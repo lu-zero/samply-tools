@@ -1,11 +1,14 @@
 //! Opening, recording, and what the terminal does with a profile.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ratatui::crossterm::event;
 use samply_profile::profile::{Error, Source};
 use samply_profile::symbols;
 
+use crate::app::App;
 use crate::cli::{Attach, Cli, Global, Load, Mode, Record};
 
 /// Run `cli`.
@@ -32,14 +35,39 @@ fn load(global: &Global, args: Load) -> Result<(), Error> {
 }
 
 /// The terminal itself.
+///
+/// A browser needs a terminal to draw in; with its output redirected, say so
+/// instead of writing escape codes into the file.
 fn app(global: &Global, source: &Source) -> Result<(), Error> {
-    let _symbols = symbols::attach(source, global.symbols)?;
-    // TODO: ratatui, with the keys `perf report` already taught everyone:
-    // Enter zooms into a frame, Esc pops, `/` filters, `s` changes the sort,
-    // `d`/`c`/`t` zoom by dso, comm and tid, Tab changes pane, `a` annotates.
-    // The status line shows samples, interval, total weight and the symbol
-    // coverage `_symbols` reports.
-    Err(Error::Unimplemented("the terminal interface"))
+    if !std::io::stdout().is_terminal() {
+        return Err(Error::Usage(
+            "the terminal interface needs a terminal (stdout is not a tty)".to_owned(),
+        ));
+    }
+    let symbols = symbols::attach(source, global.symbols)?;
+    let mut app = App::new(
+        source.path().to_path_buf(),
+        source.profile().clone(),
+        symbols,
+    );
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+/// Draw, wait for a key, repeat until the app says to leave.
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<(), Error> {
+    loop {
+        terminal.draw(|frame| app.draw(frame))?;
+        let event = event::read()?;
+        let event::Event::Key(key) = event else {
+            continue;
+        };
+        if app.key(key) {
+            return Ok(());
+        }
+    }
 }
 
 /// Record a command, then open what it wrote.

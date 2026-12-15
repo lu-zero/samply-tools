@@ -28,7 +28,7 @@ The readers and the row folding work end to end; the rest is still holes.
 | filters, folded stacks, diffs, call trees | done (engine and `samply-q` writers) |
 | `perf.data` import | not written |
 | `.syms.json` and symbol-server resolution | not written (`auto` uses the names the profile carries) |
-| the terminal interface | not written |
+| the terminal interface | a first screen: browse, sort, filter, group (no zoom or annotate yet) |
 
 Every hole returns `Error::Unimplemented` naming what is missing, so nothing
 produces a wrong number while it is absent: `samply-q tree p.jslb.gz` says what

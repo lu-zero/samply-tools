@@ -7,5 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 samply-profile.workspace = true
 winnow-args.workspace = true

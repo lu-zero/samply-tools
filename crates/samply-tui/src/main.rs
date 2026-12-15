@@ -1,5 +1,6 @@
 //! `samply-tui`: browse what a samply profile recorded.
 
+mod app;
 mod cli;
 mod run;
 
