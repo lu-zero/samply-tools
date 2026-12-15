@@ -171,6 +171,12 @@ pub fn rows(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
 }
 
 /// A single row holding every sample the query keeps.
+///
+/// It sums the per-group *inclusive* totals, so its `total_weight` is the
+/// footer of the grouped table, not the weight of the run: a sample that
+/// passes through several frames is counted in several rows' totals. On the
+/// test profile the rows sum to 12 while [`Profile::total_weight`] is 6. That
+/// is what `attr --sum` wants; for the run's own weight ask the profile.
 pub fn total(profile: &Profile, query: &Query) -> Result<Row, Error> {
     // A limit trims the breakdown, not the total: every kept sample is summed.
     let rows = fold(profile, query)?;
@@ -201,6 +207,10 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
         let Some(mut stack) = sample.stack else {
             continue;
         };
+        // A group counts a sample once, however many times its name appears in
+        // the stack: a recursive function is one row, not one per call. The
+        // stack is short, so a linear scan is cheaper than a set.
+        let mut seen: Vec<&str> = Vec::new();
         let mut innermost = true;
         while let Some(frame) = profile.stack_frame(stack) {
             let name = group_name(profile, query.group_by, sample.thread, frame);
@@ -210,7 +220,10 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
                 total_weight: Weight::ZERO,
                 samples: 0,
             });
-            row.total_weight.add(sample.weight);
+            if !seen.contains(&name) {
+                seen.push(name);
+                row.total_weight.add(sample.weight);
+            }
             if innermost {
                 row.self_weight.add(sample.weight);
                 row.samples += 1;
@@ -364,26 +377,26 @@ mod tests {
         };
         assert_eq!(
             grouped(GroupBy::Dso),
-            [("libc.so.6".to_owned(), 6.0, 12.0, 3)]
+            [("libc.so.6".to_owned(), 6.0, 6.0, 3)]
         );
         assert_eq!(
             grouped(GroupBy::Thread),
             [
-                ("worker".to_owned(), 5.0, 10.0, 2),
-                ("[tid 9]".to_owned(), 1.0, 2.0, 1),
+                ("worker".to_owned(), 5.0, 5.0, 2),
+                ("[tid 9]".to_owned(), 1.0, 1.0, 1),
             ]
         );
         assert_eq!(
             grouped(GroupBy::Process),
             [
-                ("app".to_owned(), 5.0, 10.0, 2),
-                ("app2".to_owned(), 1.0, 2.0, 1),
+                ("app".to_owned(), 5.0, 5.0, 2),
+                ("app2".to_owned(), 1.0, 1.0, 1),
             ]
         );
         assert_eq!(
             grouped(GroupBy::Category),
             [
-                ("Other".to_owned(), 4.0, 10.0, 2),
+                ("Other".to_owned(), 4.0, 6.0, 2),
                 ("GC".to_owned(), 2.0, 2.0, 1),
             ]
         );
@@ -455,11 +468,65 @@ mod tests {
     }
 
     #[test]
+    fn a_recursive_stack_counts_its_group_once() {
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 3, "prefixOffset": [0, 1, 1], "frame": [0, 1, 2]},
+                    "frameTable": {"length": 3, "func": [0, 1, 0]},
+                    "funcTable": {"length": 2, "name": [0, 1]},
+                    "stringArray": ["A", "B"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [2], "weight": [5]}}]
+            }"#,
+        )
+        .unwrap();
+        // Stack 2 is A, its caller 1 is B, whose caller 0 is A again.
+        let rows = rows(&profile, &Query::default()).unwrap();
+        let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(row("A").self_weight, Weight::new(5.0));
+        assert_eq!(row("A").total_weight, Weight::new(5.0));
+        assert_eq!(row("B").total_weight, Weight::new(5.0));
+    }
+
+    #[test]
+    fn a_legacy_prefix_and_a_prefix_offset_fold_alike() {
+        let profile = |stack: &str| {
+            read_profile(
+                format!(
+                    r#"{{
+                        "shared": {{
+                            "stackTable": {{"length": 3, {stack}, "frame": [0, 1, 2]}},
+                            "frameTable": {{"length": 3, "func": [0, 1, 2]}},
+                            "funcTable": {{"length": 3, "name": [0, 1, 2]}},
+                            "stringArray": ["main", "work", "idle"]
+                        }},
+                        "threads": [{{"name": "t", "samples": {{"stack": [2], "weight": [1]}}}}]
+                    }}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        // 0 <- 1 <- 2, in both spellings.
+        let offset = profile(r#""prefixOffset": [0, 1, 1]"#);
+        let prefix = profile(r#""prefix": [null, 0, 1]"#);
+        assert_eq!(
+            rows(&offset, &Query::default()).unwrap(),
+            rows(&prefix, &Query::default()).unwrap()
+        );
+    }
+
+    #[test]
     fn total_sums_the_rows_without_grouping() {
-        let total = total(&profile(), &Query::default()).unwrap();
+        let profile = profile();
+        let total = total(&profile, &Query::default()).unwrap();
         assert_eq!(total.name, "total");
         assert_eq!(total.self_weight.get(), 6.0);
+        // The inclusive footer: every sample counted once per stack depth.
         assert_eq!(total.total_weight.get(), 12.0);
+        // The run itself weighs each sample once.
+        assert_eq!(profile.total_weight().get(), 6.0);
         assert_eq!(total.samples, 3);
     }
 

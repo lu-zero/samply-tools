@@ -10,17 +10,13 @@ use serde_json::Value;
 
 /// What a profile's weights count.
 ///
-/// A profile's `meta.sampleUnits` and each thread's `weightType` decide it:
-/// time-based sampling counts milliseconds, event-based sampling counts
-/// samples, cycles or instructions, and an imported `perf.data` counts
-/// whatever its events count.
-///
-/// A live samply recording writes `weightType: "samples"` and a sampling
-/// interval in `meta.interval` milliseconds, so its weights are counts that
-/// the reader scales: one sample is `interval` milliseconds. The rule is in
-/// [`Profile::open`]'s reader, once, and [`Unit::Milliseconds`] is what a
-/// recording produces. `Samples` is for a weight that already counts events
-/// and has no interval to scale by.
+/// Each thread's `weightType` decides it: absent or `"samples"` is a sample
+/// count, `"tracing-ms"` is already milliseconds, and `"bytes"` is bytes. A
+/// run that mixes them has no single unit and is refused rather than added
+/// together. A sample count is scaled to milliseconds by `meta.interval` when
+/// there is one, and stays a count otherwise; a recording therefore produces
+/// [`Unit::Milliseconds`]. `Samples` is for a weight that already counts
+/// events and has no interval to scale by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
     /// Milliseconds, from a time-based sampling interval.
@@ -197,6 +193,9 @@ impl Profile {
         let Some(frame) = self.frames.get(frame as usize) else {
             return UNKNOWN;
         };
+        if frame.flags & FLAG_HAS_ADDRESS == 0 {
+            return UNKNOWN;
+        }
         frame
             .lib
             .and_then(|lib| self.libs.get(lib as usize))
@@ -209,6 +208,10 @@ impl Profile {
         let Some(frame) = self.frames.get(frame as usize) else {
             return UNKNOWN;
         };
+        // TODO: a frame with no category inherits its ancestor's (S3).
+        if frame.flags & FLAG_HAS_CATEGORY == 0 {
+            return UNKNOWN;
+        }
         frame
             .category
             .and_then(|category| self.categories.get(category as usize))
@@ -329,6 +332,9 @@ pub enum Error {
     /// Distinct from [`Error::Format`]: the input was fine, the request was
     /// not. The two profiles of a diff counting different units belong here.
     Usage(String),
+    /// The profile is well formed but counts something this reader cannot
+    /// represent, such as a mix of weight types in one run.
+    Unsupported(String),
     /// The engine does not do this yet.
     Unimplemented(&'static str),
 }
@@ -340,6 +346,7 @@ impl fmt::Display for Error {
             Error::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Error::Format(message) => write!(f, "malformed profile: {message}"),
             Error::Usage(message) => f.write_str(message),
+            Error::Unsupported(message) => write!(f, "unsupported profile: {message}"),
             Error::Unimplemented(what) => write!(f, "not implemented yet: {what}"),
         }
     }
@@ -371,12 +378,24 @@ const UNKNOWN: &str = "[unknown]";
 /// The JSLB signature, without its version word.
 const JSLB_MAGIC: &[u8] = b"\xDC\xDFJSLB";
 
+// The bits of `frameTable.flags` this reader uses (processed profile v71+).
+// The rest (inlined, native symbol, line, column) do not change a row.
+const FLAG_HAS_ADDRESS: u8 = 1 << 1;
+const FLAG_HAS_CATEGORY: u8 = 1 << 2;
+
+/// A profile from before the flags column: every frame had an address and a
+/// category.
+const LEGACY_FRAME_FLAGS: u8 = FLAG_HAS_ADDRESS | FLAG_HAS_CATEGORY;
+
 /// One frame, flattened to the lookups a row needs.
 #[derive(Debug, Clone)]
 struct Frame {
     func: Option<u32>,
     lib: Option<u32>,
     category: Option<u32>,
+    /// `frameTable.flags`, which says whether `lib` and `category` mean
+    /// anything.
+    flags: u8,
 }
 
 /// One stack node: a frame and its caller.
@@ -626,6 +645,25 @@ impl<'a> Reader<'a> {
             .collect()
     }
 
+    /// A whole value, reading a `{"$s": N}` slab placeholder if it is one.
+    ///
+    /// Any root value can be a slab, so every table the reader pulls out of
+    /// the document goes through here, not just the string array.
+    fn resolve(&self, path: &str, value: &Value) -> Result<Value, Error> {
+        let Some(index) = Self::slab(value) else {
+            return Ok(value.clone());
+        };
+        let slabs = self.slabs.as_ref().ok_or_else(|| {
+            Error::Format(format!(
+                "{path} is a slab placeholder in a plain JSON profile"
+            ))
+        })?;
+        let bytes = slabs
+            .read_subjson_bytes(SlabPlaceholder(index))
+            .map_err(|error| Error::Format(format!("{path}: {error}")))?;
+        serde_json::from_slice(bytes).map_err(|error| Error::Format(format!("{path}: {error}")))
+    }
+
     /// A string table, as an inline array or a JSON slab.
     ///
     /// A non-string entry stays `None`, so a lookup through it is `"[unknown]"`
@@ -634,21 +672,7 @@ impl<'a> Reader<'a> {
         let Some(value) = self.get(path) else {
             return Ok(Vec::new());
         };
-        let value = match Self::slab(value) {
-            Some(index) => {
-                let slabs = self.slabs.as_ref().ok_or_else(|| {
-                    Error::Format(format!(
-                        "{path} is a slab placeholder in a plain JSON profile"
-                    ))
-                })?;
-                let bytes = slabs
-                    .read_subjson_bytes(SlabPlaceholder(index))
-                    .map_err(|error| Error::Format(format!("{path}: {error}")))?;
-                serde_json::from_slice(bytes)
-                    .map_err(|error| Error::Format(format!("{path}: {error}")))?
-            }
-            None => value.clone(),
-        };
+        let value = self.resolve(path, value)?;
         let array = value
             .as_array()
             .ok_or_else(|| Error::Format(format!("{path} is not an array")))?;
@@ -674,33 +698,74 @@ impl<'a> Reader<'a> {
         Ok(Some(ms))
     }
 
-    fn funcs(&self) -> Result<Vec<Option<u32>>, Error> {
+    /// The function names, and how many functions the tables describe.
+    ///
+    /// `funcTable.length` is only a claim: allocating it before checking it
+    /// lets a one-line file ask for exabytes. When the name column exists it
+    /// is the count; otherwise the count is what `frameTable.func` actually
+    /// refers to, and the names stay empty (every function is nameless, which
+    /// is what an unreferenced function would have been anyway).
+    fn funcs(&self, string_count: usize) -> Result<(Vec<Option<u32>>, usize), Error> {
         let declared = self
             .get("shared.funcTable.length")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
-        let names = match self.get("shared.funcTable.name") {
-            Some(value) => self.ints(value, "funcTable.name")?,
-            None => Vec::new(),
+        let Some(value) = self.get("shared.funcTable.name") else {
+            let referenced = match self.get("shared.frameTable.func") {
+                Some(value) => self.ints(value, "frameTable.func")?,
+                None => Vec::new(),
+            };
+            let mut count = 0usize;
+            for (index, func) in referenced.into_iter().enumerate() {
+                let Some(func) = func.filter(|func| *func >= 0) else {
+                    continue;
+                };
+                let func = usize::try_from(func).map_err(|_| {
+                    Error::Format(format!(
+                        "frameTable.func[{index}] = {func} does not fit in an index"
+                    ))
+                })?;
+                if func > u32::MAX as usize {
+                    return Err(Error::Format(format!(
+                        "frameTable.func[{index}] = {func} does not fit in an index"
+                    )));
+                }
+                count = count.max(func + 1);
+            }
+            if let Some(declared) = declared
+                && declared < count
+            {
+                return Err(Error::Format(format!(
+                    "funcTable.length is {declared}, but frameTable.func refers to function {}",
+                    count - 1
+                )));
+            }
+            return Ok((Vec::new(), count));
         };
-        let count = declared.unwrap_or(names.len());
-        if !names.is_empty() && names.len() != count {
+
+        let names = self.ints(value, "funcTable.name")?;
+        let count = names.len();
+        if let Some(declared) = declared
+            && declared != count
+        {
             return Err(Error::Format(format!(
-                "funcTable.name has {} entries, but funcTable.length is {count}",
-                names.len()
+                "funcTable.name has {count} entries, but funcTable.length is {declared}"
             )));
         }
         let mut funcs = vec![None; count];
-        for (func, name) in names.into_iter().enumerate() {
-            funcs[func] = match name {
-                Some(name) if name >= 0 => Some(name as u32),
-                _ => None,
-            };
+        for (index, name) in names.into_iter().enumerate() {
+            funcs[index] =
+                resolve_index(name, string_count, "stringArray", "funcTable.name", index)?;
         }
-        Ok(funcs)
+        Ok((funcs, count))
     }
 
-    fn frames(&self, func_count: usize) -> Result<Vec<Frame>, Error> {
+    fn frames(
+        &self,
+        func_count: usize,
+        lib_count: usize,
+        category_count: usize,
+    ) -> Result<Vec<Frame>, Error> {
         let declared = self
             .get("shared.frameTable.length")
             .and_then(Value::as_u64)
@@ -714,6 +779,10 @@ impl<'a> Reader<'a> {
             Some(value) => Some(self.ints(value, "frameTable.category")?),
             None => None,
         };
+        let flags = match self.get("shared.frameTable.flags") {
+            Some(value) => Some(self.ints(value, "frameTable.flags")?),
+            None => None,
+        };
 
         let count = declared.unwrap_or(funcs.len());
         if funcs.len() != count {
@@ -725,6 +794,7 @@ impl<'a> Reader<'a> {
         for (path, column) in [
             ("frameTable.lib", &libs),
             ("frameTable.category", &categories),
+            ("frameTable.flags", &flags),
         ] {
             if let Some(column) = column
                 && column.len() != count
@@ -738,32 +808,51 @@ impl<'a> Reader<'a> {
 
         let mut frames = Vec::with_capacity(count);
         for index in 0..count {
-            let func = match funcs[index] {
-                Some(func) if func >= 0 => {
-                    let func = func as usize;
-                    if func >= func_count {
-                        return Err(Error::Format(format!(
-                            "frameTable.func[{index}] = {func} is past funcTable"
-                        )));
-                    }
-                    Some(func as u32)
-                }
-                _ => None,
+            let flags = match flags.as_ref().and_then(|column| column[index]) {
+                Some(flags) => u8::try_from(flags).map_err(|_| {
+                    Error::Format(format!("frameTable.flags[{index}] = {flags} is not a byte"))
+                })?,
+                None => LEGACY_FRAME_FLAGS,
             };
-            let lib = libs
-                .as_ref()
-                .and_then(|column| column[index])
-                .filter(|lib| *lib >= 0)
-                .map(|lib| lib as u32);
-            let category = categories
-                .as_ref()
-                .and_then(|column| column[index])
-                .filter(|category| *category >= 0)
-                .map(|category| category as u32);
+            let has_address = flags & FLAG_HAS_ADDRESS != 0;
+            let has_category = flags & FLAG_HAS_CATEGORY != 0;
+
+            let func = resolve_index(
+                funcs[index],
+                func_count,
+                "funcTable",
+                "frameTable.func",
+                index,
+            )?;
+            // A column whose flag is unset is not a reference at all, so it is
+            // neither followed nor rejected.
+            let lib = if has_address {
+                resolve_index(
+                    libs.as_ref().and_then(|column| column[index]),
+                    lib_count,
+                    "libs",
+                    "frameTable.lib",
+                    index,
+                )?
+            } else {
+                None
+            };
+            let category = if has_category {
+                resolve_index(
+                    categories.as_ref().and_then(|column| column[index]),
+                    category_count,
+                    "meta.categories",
+                    "frameTable.category",
+                    index,
+                )?
+            } else {
+                None
+            };
             frames.push(Frame {
                 func,
                 lib,
                 category,
+                flags,
             });
         }
         Ok(frames)
@@ -832,26 +921,34 @@ impl<'a> Reader<'a> {
         } else if let Some(prefixes) = prefixes {
             let mut parents = Vec::with_capacity(count);
             for (index, prefix) in prefixes.into_iter().enumerate() {
-                let prefix = prefix
-                    .ok_or_else(|| Error::Format(format!("stackTable.prefix[{index}] is null")))?;
+                // The old spelling is a parent index: Firefox's v66 upgrader
+                // did `prefixOffset[i] = p === null ? 0 : i - p`, so `null` is
+                // a root and `0` is a perfectly good parent.
+                let Some(prefix) = prefix else {
+                    parents.push(None);
+                    continue;
+                };
                 if prefix < 0 {
                     return Err(Error::Format(format!(
                         "stackTable.prefix[{index}] = {prefix} is negative"
                     )));
                 }
-                let prefix = prefix as usize;
-                // The old spelling: 0 means "no parent", even though 0 is a
-                // valid stack.
-                if prefix == 0 {
-                    parents.push(None);
-                } else {
-                    if prefix >= count {
-                        return Err(Error::Format(format!(
-                            "stackTable.prefix[{index}] = {prefix} is past the stack table"
-                        )));
-                    }
-                    parents.push(Some(prefix as u32));
+                let prefix = usize::try_from(prefix).map_err(|_| {
+                    Error::Format(format!(
+                        "stackTable.prefix[{index}] = {prefix} does not fit in an index"
+                    ))
+                })?;
+                if prefix >= count {
+                    return Err(Error::Format(format!(
+                        "stackTable.prefix[{index}] = {prefix} is past the stack table"
+                    )));
                 }
+                let parent = u32::try_from(prefix).map_err(|_| {
+                    Error::Format(format!(
+                        "stackTable.prefix[{index}] = {prefix} does not fit in an index"
+                    ))
+                })?;
+                parents.push(Some(parent));
             }
             check_acyclic(&parents)?;
             parents
@@ -902,11 +999,11 @@ impl<'a> Reader<'a> {
         };
 
         let strings = self.strings("shared.stringArray")?;
-        let funcs = self.funcs()?;
-        let frames = self.frames(funcs.len())?;
-        let stacks = self.stacks(frames.len())?;
+        let (funcs, func_count) = self.funcs(strings.len())?;
         let libs = self.libs()?;
         let categories = self.categories()?;
+        let frames = self.frames(func_count, libs.len(), categories.len())?;
+        let stacks = self.stacks(frames.len())?;
 
         let threads_value = self.subjson("threads")?;
         let threads_array = threads_value
@@ -932,22 +1029,56 @@ impl<'a> Reader<'a> {
             weight_types.push(weight_type);
         }
 
-        // A weight is milliseconds only when the interval is known and every
-        // thread counts samples; a mix of weight types is left as recorded,
-        // because one number cannot be two units.
-        let scales = interval_ms.is_some_and(|ms| ms > 0.0)
-            && weight_types
-                .iter()
-                .all(|kind| kind.as_deref().is_none_or(|kind| kind == "samples"));
-        let unit = if scales {
-            Unit::Milliseconds
+        // A thread's `weightType` decides what its weights count. One run can
+        // only be one unit, so a mix is refused rather than added together.
+        let mut all_samples = true;
+        let mut all_tracing = true;
+        let mut all_bytes = true;
+        let mut present: Vec<&str> = Vec::new();
+        for kind in &weight_types {
+            let name = match kind.as_deref() {
+                None | Some("samples") => "samples",
+                Some("tracing-ms") => "tracing-ms",
+                Some("bytes") => "bytes",
+                Some(other) => {
+                    return Err(Error::Unsupported(format!(
+                        "unknown sample weight type `{other}`"
+                    )));
+                }
+            };
+            if !present.contains(&name) {
+                present.push(name);
+            }
+            match name {
+                "samples" => {
+                    all_tracing = false;
+                    all_bytes = false;
+                }
+                "tracing-ms" => {
+                    all_samples = false;
+                    all_bytes = false;
+                }
+                _ => {
+                    all_samples = false;
+                    all_tracing = false;
+                }
+            }
+        }
+        // With no threads every set is empty, and the first rule decides by
+        // the interval alone.
+        let (unit, factor) = if all_samples && interval_ms.is_some_and(|ms| ms > 0.0) {
+            (Unit::Milliseconds, interval_ms.unwrap_or(0.0))
+        } else if all_samples {
+            (Unit::Samples, 1.0)
+        } else if all_tracing {
+            (Unit::Milliseconds, 1.0)
+        } else if all_bytes {
+            (Unit::Bytes, 1.0)
         } else {
-            Unit::Samples
-        };
-        let factor = if scales {
-            interval_ms.unwrap_or(0.0)
-        } else {
-            1.0
+            return Err(Error::Unsupported(format!(
+                "mixed sample weight types: {}",
+                present.join(", ")
+            )));
         };
 
         let stack_count = stacks.len();
@@ -961,13 +1092,16 @@ impl<'a> Reader<'a> {
             let stack_value = samples_object.get("stack").ok_or_else(|| {
                 Error::Format(format!("threads[{index}].samples.stack is missing"))
             })?;
-            let weight_value = samples_object.get("weight").ok_or_else(|| {
-                Error::Format(format!("threads[{index}].samples.weight is missing"))
-            })?;
             let stack_column =
                 self.ints(stack_value, &format!("threads[{index}].samples.stack"))?;
-            let weight_column =
-                self.numbers(weight_value, &format!("threads[{index}].samples.weight"))?;
+            // `weight` is `null | number[]`: null (or absent) means one per
+            // sample, which is what the v29 upgrader writes explicitly.
+            let weight_column = match samples_object.get("weight") {
+                None | Some(Value::Null) => vec![1.0; stack_column.len()],
+                Some(weight_value) => {
+                    self.numbers(weight_value, &format!("threads[{index}].samples.weight"))?
+                }
+            };
             if stack_column.len() != weight_column.len() {
                 return Err(Error::Format(format!(
                     "threads[{index}].samples.weight has {} entries but stack has {}",
@@ -1023,6 +1157,7 @@ impl<'a> Reader<'a> {
         let Some(value) = self.get("libs") else {
             return Ok(Vec::new());
         };
+        let value = self.resolve("libs", value)?;
         let array = value
             .as_array()
             .ok_or_else(|| Error::Format("libs is not an array".to_owned()))?;
@@ -1036,6 +1171,7 @@ impl<'a> Reader<'a> {
         let Some(value) = self.get("meta.categories") else {
             return Ok(Vec::new());
         };
+        let value = self.resolve("meta.categories", value)?;
         let array = value
             .as_array()
             .ok_or_else(|| Error::Format("meta.categories is not an array".to_owned()))?;
@@ -1066,6 +1202,43 @@ fn thread_name(thread: &Value, index: usize) -> String {
         _ => index.to_string(),
     };
     format!("[tid {tid}]")
+}
+
+/// Resolve one table index.
+///
+/// A null or negative entry is absent, and the caller gets `None`. A present
+/// entry is range-checked against its table and narrowed with `try_from`, so a
+/// value too big for a `u32` is an error rather than a silent wrap to another
+/// row.
+fn resolve_index(
+    value: Option<i64>,
+    table_len: usize,
+    table: &str,
+    column: &str,
+    row: usize,
+) -> Result<Option<u32>, Error> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value < 0 {
+        return Ok(None);
+    }
+    let index = usize::try_from(value).map_err(|_| {
+        Error::Format(format!(
+            "{column}[{row}] = {value} does not fit in an index"
+        ))
+    })?;
+    if index >= table_len {
+        return Err(Error::Format(format!(
+            "{column}[{row}] = {index} is past {table}"
+        )));
+    }
+    let index = u32::try_from(index).map_err(|_| {
+        Error::Format(format!(
+            "{column}[{row}] = {index} does not fit in an index"
+        ))
+    })?;
+    Ok(Some(index))
 }
 
 /// Reject a legacy `prefix` column that loops.
@@ -1180,7 +1353,7 @@ mod tests {
         let profile = read(
             r#"{
                 "shared": {
-                    "stackTable": {"length": 3, "prefix": [0, 0, 1], "frame": [0, 1, 2]},
+                    "stackTable": {"length": 3, "prefix": [null, null, 1], "frame": [0, 1, 2]},
                     "frameTable": {"length": 3, "func": [0, 1, 2]},
                     "funcTable": {"length": 3, "name": [0, 1, 2]},
                     "stringArray": ["main", "work", "idle"]
@@ -1201,7 +1374,8 @@ mod tests {
                 "shared": {
                     "stackTable": {"length": 3, "prefix": [0, 2, 1], "frame": [0, 1, 2]},
                     "frameTable": {"length": 3, "func": [0, 1, 2]},
-                    "funcTable": {"length": 3, "name": [0, 1, 2]}
+                    "funcTable": {"length": 3, "name": [0, 1, 2]},
+                    "stringArray": ["main", "work", "idle"]
                 },
                 "threads": []
             }"#,
@@ -1294,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_sample_weight_is_left_as_recorded() {
+    fn a_bytes_weight_is_bytes() {
         let profile = read(
             r#"{
                 "meta": {"interval": 2},
@@ -1308,7 +1482,232 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(profile.unit(), Unit::Samples);
+        assert_eq!(profile.unit(), Unit::Bytes);
         assert_eq!(profile.total_weight(), Weight::new(3.0));
+    }
+
+    #[test]
+    fn a_tracing_ms_weight_is_already_milliseconds() {
+        let profile = read(
+            r#"{
+                "meta": {"interval": 2},
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["main"]
+                },
+                "threads": [{"name": "t", "samples": {"weightType": "tracing-ms", "stack": [0], "weight": [3]}}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(profile.unit(), Unit::Milliseconds);
+        // The interval does not scale a weight that is already milliseconds.
+        assert_eq!(profile.total_weight(), Weight::new(3.0));
+    }
+
+    #[test]
+    fn a_mix_of_weight_types_is_unsupported() {
+        let error = read(
+            r#"{
+                "meta": {"interval": 1},
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["main"]
+                },
+                "threads": [
+                    {"name": "a", "samples": {"weightType": "samples", "stack": [0], "weight": [1]}},
+                    {"name": "b", "samples": {"weightType": "bytes", "stack": [0], "weight": [1]}}
+                ]
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Unsupported(message) if message.contains("samples") && message.contains("bytes")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_weight_type_is_unsupported() {
+        let error = read(
+            r#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["main"]
+                },
+                "threads": [{"name": "t", "samples": {"weightType": "furlongs", "stack": [0], "weight": [1]}}]
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Unsupported(message) if message.contains("furlongs")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_absent_or_null_weight_is_one_per_sample() {
+        let profile = |weight: &str| {
+            read(&format!(
+                r#"{{
+                    "shared": {{
+                        "stackTable": {{"length": 1, "prefixOffset": [0], "frame": [0]}},
+                        "frameTable": {{"length": 1, "func": [0]}},
+                        "funcTable": {{"length": 1, "name": [0]}},
+                        "stringArray": ["main"]
+                    }},
+                    "threads": [{{"name": "t", "samples": {{"stack": [0, 0]{weight}}}}}]
+                }}"#
+            ))
+            .unwrap()
+        };
+        for profile in [profile(""), profile(r#", "weight": null"#)] {
+            assert_eq!(profile.unit(), Unit::Samples);
+            assert_eq!(profile.sample_count(), 2);
+            assert_eq!(profile.total_weight(), Weight::new(2.0));
+        }
+    }
+
+    #[test]
+    fn a_huge_func_table_length_is_an_error_not_an_allocation() {
+        let error =
+            read(r#"{"shared":{"funcTable":{"length":18446744073709551615}},"threads":[]}"#)
+                .unwrap_err();
+        assert!(matches!(&error, Error::Format(_)), "{error}");
+    }
+
+    #[test]
+    fn a_func_table_without_names_is_counted_by_what_is_referenced() {
+        let profile = read(
+            r#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [1]},
+                    "funcTable": {"length": 2}
+                },
+                "threads": [{"name": "t", "samples": {"stack": [0], "weight": [1]}}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(profile.frame_name(0), "[unknown]");
+        // A declared length shorter than what is referenced is malformed.
+        let error = read(
+            r#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [1]},
+                    "funcTable": {"length": 1}
+                },
+                "threads": []
+            }"#,
+        )
+        .unwrap_err();
+        assert!(matches!(&error, Error::Format(_)), "{error}");
+    }
+
+    #[test]
+    fn an_index_past_its_table_is_an_error_not_a_wrapped_row() {
+        let base = |frame_extra: &str, func_name: &str, strings: &str| {
+            format!(
+                r#"{{
+                    "shared": {{
+                        "stackTable": {{"length": 1, "prefixOffset": [0], "frame": [0]}},
+                        "frameTable": {{"length": 1, "func": [0]{frame_extra}}},
+                        "funcTable": {{"length": 1, "name": [{func_name}]}},
+                        "stringArray": {strings}
+                    }},
+                    "threads": []
+                }}"#
+            )
+        };
+        // `as u32` would turn this into 0 and name the wrong function.
+        let error = read(&base("", "4294967296", r#"["main"]"#)).unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("funcTable.name")),
+            "{error}"
+        );
+        // A frame index too big for the function table's count.
+        let error = read(
+            r#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [4294967296]},
+                    "funcTable": {"length": 1}
+                },
+                "threads": []
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("frameTable.func")),
+            "{error}"
+        );
+        // A lib index past `libs`, when the frame has an address.
+        let error = read(&base(r#", "flags": [2], "lib": [5]"#, "0", r#"["main"]"#)).unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("frameTable.lib")),
+            "{error}"
+        );
+        // A category index past `meta.categories`, when the frame has one.
+        let error = read(&base(
+            r#", "flags": [4], "category": [5]"#,
+            "0",
+            r#"["main"]"#,
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("frameTable.category")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_frame_without_an_address_has_no_dso() {
+        let profile = read(
+            r#"{
+                "libs": [{"name": "libc.so.6"}],
+                "meta": {"categories": [{"name": "Other"}]},
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "flags": [4], "func": [0], "lib": [99], "category": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["main"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [0], "weight": [1]}}]
+            }"#,
+        )
+        .unwrap();
+        // flags = hasCategory only: the bogus lib index is not a reference.
+        assert_eq!(profile.frame_dso(0), "[unknown]");
+        assert_eq!(profile.frame_category(0), "Other");
+    }
+
+    #[test]
+    fn a_slabbed_libs_table_is_resolved() {
+        let mut builder = json_slabs::Builder::new();
+        let libs = builder.add_json_slab(br#"[{"name":"libc.so.6"}]"#.to_vec());
+        let categories = builder.add_json_slab(br#"[{"name":"Other"}]"#.to_vec());
+        let skeleton = format!(
+            r#"{{
+                "libs": {libs:#},
+                "meta": {{"categories": {categories:#}}},
+                "shared": {{
+                    "stackTable": {{"length": 1, "prefixOffset": [0], "frame": [0]}},
+                    "frameTable": {{"length": 1, "flags": [6], "func": [0], "lib": [0], "category": [0]}},
+                    "funcTable": {{"length": 1, "name": [0]}},
+                    "stringArray": ["main"]
+                }},
+                "threads": []
+            }}"#
+        );
+        let bytes = builder.finish(skeleton.as_bytes());
+        let profile = read_profile(&bytes).unwrap();
+        assert_eq!(profile.frame_dso(0), "libc.so.6");
+        assert_eq!(profile.frame_category(0), "Other");
     }
 }
