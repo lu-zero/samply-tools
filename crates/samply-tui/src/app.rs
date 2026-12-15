@@ -14,8 +14,28 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row as TableRow, Table, TableStat
 
 use samply_profile::profile::{Profile, Row, Unit, Weight};
 use samply_profile::query;
-use samply_profile::query::{Filter, GroupBy, Query, SortKey};
+use samply_profile::query::{Direction, Filter, GroupBy, Query, SortKey, Tree, TreeNode};
 use samply_profile::symbols::Symbols;
+
+/// How many levels a tree view expands.
+const TREE_DEPTH: usize = 8;
+
+/// What the body shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// The flat, grouped table.
+    Rows,
+    /// The caller tree, flattened for navigation.
+    Tree,
+}
+
+/// One line of the flattened tree.
+struct TreeLine {
+    depth: usize,
+    name: String,
+    self_weight: Weight,
+    total_weight: Weight,
+}
 
 /// Everything the screen shows and everything a key changes.
 pub struct App {
@@ -41,6 +61,10 @@ pub struct App {
     history: Vec<Option<Filter>>,
     /// A one-line note: a bad filter, a reload, the keys.
     message: Option<String>,
+    /// Which body is on screen.
+    view: View,
+    /// The caller tree of the current query, flattened, when `view` is Tree.
+    tree: Vec<TreeLine>,
 }
 
 impl App {
@@ -61,6 +85,8 @@ impl App {
             editing: None,
             history: Vec::new(),
             message: None,
+            view: View::Rows,
+            tree: Vec::new(),
         };
         app.reload();
         app
@@ -78,6 +104,45 @@ impl App {
                 self.rows.clear();
                 self.message = Some(error.to_string());
             }
+        }
+        if self.view == View::Tree {
+            self.rebuild_tree();
+        }
+    }
+
+    /// Expand the caller tree of the current query for the tree view.
+    fn rebuild_tree(&mut self) {
+        match query::tree(
+            &self.profile,
+            &self.symbols,
+            &self.query,
+            Direction::Callers,
+            TREE_DEPTH,
+        ) {
+            Ok(Tree { roots }) => {
+                self.tree.clear();
+                flatten(&roots, 0, &mut self.tree);
+            }
+            Err(error) => {
+                self.tree.clear();
+                self.message = Some(error.to_string());
+            }
+        }
+    }
+
+    /// How many lines the body has.
+    fn len(&self) -> usize {
+        match self.view {
+            View::Rows => self.rows.len(),
+            View::Tree => self.tree.len(),
+        }
+    }
+
+    /// The name of the selected line, in either view.
+    fn selected_name(&self) -> Option<&str> {
+        match self.view {
+            View::Rows => self.rows.get(self.selected).map(|row| row.name.as_str()),
+            View::Tree => self.tree.get(self.selected).map(|line| line.name.as_str()),
         }
     }
 
@@ -148,6 +213,17 @@ impl App {
                 };
                 self.reload();
             }
+            KeyCode::Char('t') => {
+                self.view = match self.view {
+                    View::Rows => View::Tree,
+                    View::Tree => View::Rows,
+                };
+                self.selected = 0;
+                self.offset = 0;
+                if self.view == View::Tree {
+                    self.rebuild_tree();
+                }
+            }
             KeyCode::Char('/') => {
                 self.editing = Some(String::new());
                 self.message = None;
@@ -164,10 +240,10 @@ impl App {
 
     /// Keep only the selected row's name, remembering where to pop back to.
     fn zoom(&mut self) {
-        let Some(row) = self.rows.get(self.selected) else {
+        let Some(name) = self.selected_name() else {
             return;
         };
-        let text = format!("name == \"{}\"", escape(&row.name));
+        let text = format!("name == \"{}\"", escape(name));
         match Filter::parse(&text) {
             Ok(filter) => {
                 self.history.push(self.query.filter.clone());
@@ -196,7 +272,7 @@ impl App {
 
     /// Select a row, clamped, and scroll it into view.
     fn select(&mut self, index: usize) {
-        let last = self.rows.len().saturating_sub(1);
+        let last = self.len().saturating_sub(1);
         self.selected = index.min(last);
         if self.selected < self.offset {
             self.offset = self.selected;
@@ -240,37 +316,66 @@ impl App {
         self.viewport = body.height.saturating_sub(2) as usize; // header + margin
         self.select(self.selected);
 
-        let rows = self.rows.iter().map(|row| {
-            TableRow::new([
-                Cell::from(format!("{:.1}", row.self_weight.get())),
-                Cell::from(format!("{:.1}%", row.self_share(self.total) * 100.0)),
-                Cell::from(format!("{:.1}", row.total_weight.get())),
-                Cell::from(format!("{:.1}%", row.total_share(self.total) * 100.0)),
-                Cell::from(row.samples.to_string()),
-                Cell::from(row.name.clone()),
-            ])
-        });
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(9),
-                Constraint::Length(6),
-                Constraint::Length(9),
-                Constraint::Length(6),
-                Constraint::Length(7),
-                Constraint::Min(10),
-            ],
-        )
-        .header(TableRow::new([
-            format!("self {}", self.unit),
-            "self%".to_owned(),
-            format!("total {}", self.unit),
-            "total%".to_owned(),
-            "samples".to_owned(),
-            "name".to_owned(),
-        ]))
-        .block(Block::bordered())
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let (rows, widths, headers): (Vec<TableRow>, Vec<Constraint>, Vec<String>) = match self.view
+        {
+            View::Rows => (
+                self.rows
+                    .iter()
+                    .map(|row| {
+                        TableRow::new([
+                            Cell::from(format!("{:.1}", row.self_weight.get())),
+                            Cell::from(format!("{:.1}%", row.self_share(self.total) * 100.0)),
+                            Cell::from(format!("{:.1}", row.total_weight.get())),
+                            Cell::from(format!("{:.1}%", row.total_share(self.total) * 100.0)),
+                            Cell::from(row.samples.to_string()),
+                            Cell::from(row.name.clone()),
+                        ])
+                    })
+                    .collect(),
+                vec![
+                    Constraint::Length(9),
+                    Constraint::Length(6),
+                    Constraint::Length(9),
+                    Constraint::Length(6),
+                    Constraint::Length(7),
+                    Constraint::Min(10),
+                ],
+                vec![
+                    format!("self {}", self.unit),
+                    "self%".to_owned(),
+                    format!("total {}", self.unit),
+                    "total%".to_owned(),
+                    "samples".to_owned(),
+                    "name".to_owned(),
+                ],
+            ),
+            View::Tree => (
+                self.tree
+                    .iter()
+                    .map(|line| {
+                        TableRow::new([
+                            Cell::from(format!("{:.1}", line.total_weight.get())),
+                            Cell::from(format!("{:.1}", line.self_weight.get())),
+                            Cell::from(format!("{}{}", "  ".repeat(line.depth), line.name)),
+                        ])
+                    })
+                    .collect(),
+                vec![
+                    Constraint::Length(9),
+                    Constraint::Length(9),
+                    Constraint::Min(10),
+                ],
+                vec![
+                    format!("total {}", self.unit),
+                    format!("self {}", self.unit),
+                    "name (callers first)".to_owned(),
+                ],
+            ),
+        };
+        let table = Table::new(rows, widths)
+            .header(TableRow::new(headers))
+            .block(Block::bordered())
+            .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut state = TableState::default().with_selected(Some(self.selected));
         frame.render_stateful_widget(table, body, &mut state);
 
@@ -281,6 +386,19 @@ impl App {
             }),
         };
         frame.render_widget(Paragraph::new(status), footer);
+    }
+}
+
+/// Depth first, parents before children, in the order the engine gave.
+fn flatten(nodes: &[TreeNode], depth: usize, lines: &mut Vec<TreeLine>) {
+    for node in nodes {
+        lines.push(TreeLine {
+            depth,
+            name: node.name.clone(),
+            self_weight: node.self_weight,
+            total_weight: node.total_weight,
+        });
+        flatten(&node.children, depth + 1, lines);
     }
 }
 
@@ -431,6 +549,60 @@ mod tests {
             process: "",
             category: "",
         }));
+    }
+
+    #[test]
+    fn t_toggles_to_the_caller_tree_and_back() {
+        let mut app = app();
+        assert!(!press(&mut app, KeyCode::Char('t')));
+        assert_eq!(app.view, View::Tree);
+        let text = screen(&mut app, 100, 16);
+        assert!(text.contains("callers first"), "{text}");
+        // idle is a leaf, so its caller main sits directly under it.
+        let idle = app
+            .tree
+            .iter()
+            .position(|line| line.name == "idle")
+            .unwrap();
+        let depth = app.tree[idle].depth;
+        assert!(
+            app.tree[idle + 1..]
+                .iter()
+                .take_while(|line| line.depth > depth)
+                .any(|line| line.name == "main" && line.depth == depth + 1),
+            "{:?}",
+            app.tree
+                .iter()
+                .map(|l| (&l.name, l.depth))
+                .collect::<Vec<_>>()
+        );
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.view, View::Rows);
+    }
+
+    #[test]
+    fn a_tree_line_zooms_and_esc_pops() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('t'));
+        let name = app.tree[0].name.clone();
+        assert!(!press(&mut app, KeyCode::Enter));
+        assert_eq!(app.tree[0].name, name);
+        assert!(app.tree[0].total_weight.get() > 0.0);
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
+    fn the_selection_is_independent_per_view() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.selected, 0, "switching views starts at the top");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.selected, 0);
     }
 
     #[test]
