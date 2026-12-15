@@ -3,7 +3,7 @@
 //! Hermetic: only the two files committed beside this test are opened.
 
 use samply_profile::query;
-use samply_profile::{GroupBy, Query, Source};
+use samply_profile::{GroupBy, Query, Source, Symbols};
 
 fn open(name: &str) -> Source {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,10 +28,11 @@ fn the_small_fixture_agrees_across_encodings() {
     assert_eq!(json.profile().thread_count(), 1);
     assert_eq!(json.profile().total_weight().get(), 8.0);
 
+    let symbols = Symbols::default();
     let query = Query::default();
     assert_eq!(
-        query::rows(json.profile(), &query).unwrap(),
-        query::rows(jslb.profile(), &query).unwrap()
+        query::rows(json.profile(), &symbols, &query).unwrap(),
+        query::rows(jslb.profile(), &symbols, &query).unwrap()
     );
 
     let query = Query {
@@ -39,7 +40,7 @@ fn the_small_fixture_agrees_across_encodings() {
         ..Query::default()
     };
     assert_eq!(
-        query::rows(json.profile(), &query).unwrap(),
-        query::rows(jslb.profile(), &query).unwrap()
+        query::rows(json.profile(), &symbols, &query).unwrap(),
+        query::rows(jslb.profile(), &symbols, &query).unwrap()
     );
 }

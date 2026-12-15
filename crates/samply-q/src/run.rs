@@ -45,8 +45,8 @@ fn top(global: &Global, args: Top) -> Result<Outcome, Error> {
     };
     show(global, &query);
 
-    let (source, _symbols) = open(global, &args.profile)?;
-    let rows = query::rows(source.profile(), &query)?;
+    let (source, symbols) = open(global, &args.profile)?;
+    let rows = query::rows(source.profile(), &symbols, &query)?;
     let mut out = Out::new(global)?;
     out.rows(&rows, source.profile())?;
     out.finish()?;
@@ -63,8 +63,8 @@ fn stat(global: &Global, args: Stat) -> Result<Outcome, Error> {
     };
     show(global, &query);
 
-    let (source, _symbols) = open(global, &args.profile)?;
-    let rows = query::rows(source.profile(), &query)?;
+    let (source, symbols) = open(global, &args.profile)?;
+    let rows = query::rows(source.profile(), &symbols, &query)?;
     let mut out = Out::new(global)?;
     out.rows(&rows, source.profile())?;
     out.finish()?;
@@ -79,8 +79,14 @@ fn tree(global: &Global, args: Tree) -> Result<Outcome, Error> {
     };
     show(global, &query);
 
-    let (source, _symbols) = open(global, &args.profile)?;
-    let tree = query::tree(source.profile(), &query, args.direction, args.depth)?;
+    let (source, symbols) = open(global, &args.profile)?;
+    let tree = query::tree(
+        source.profile(),
+        &symbols,
+        &query,
+        args.direction,
+        args.depth,
+    )?;
     let mut out = Out::new(global)?;
     out.tree(&tree, source.profile())?;
     out.finish()?;
@@ -96,13 +102,13 @@ fn attr(global: &Global, args: Attr) -> Result<Outcome, Error> {
     };
     show(global, &query);
 
-    let (source, _symbols) = open(global, &args.profile)?;
+    let (source, symbols) = open(global, &args.profile)?;
     let mut out = Out::new(global)?;
     if args.sum {
-        let row = query::total(source.profile(), &query)?;
+        let row = query::total(source.profile(), &symbols, &query)?;
         out.rows(&[row], source.profile())?;
     } else {
-        let rows = query::rows(source.profile(), &query)?;
+        let rows = query::rows(source.profile(), &symbols, &query)?;
         out.rows(&rows, source.profile())?;
     }
     out.finish()?;
@@ -117,9 +123,15 @@ fn diff(global: &Global, args: Diff) -> Result<Outcome, Error> {
     };
     show(global, &query);
 
-    let (base, _base_symbols) = open(global, &args.base)?;
-    let (new, _new_symbols) = open(global, &args.new)?;
-    let all = query::diff(base.profile(), new.profile(), &query)?;
+    let (base, base_symbols) = open(global, &args.base)?;
+    let (new, new_symbols) = open(global, &args.new)?;
+    let all = query::diff(
+        base.profile(),
+        &base_symbols,
+        new.profile(),
+        &new_symbols,
+        &query,
+    )?;
 
     // The gate judges every matched row, before `--threshold` trims what is
     // shown: raising the report threshold must not silence a regression.
@@ -161,8 +173,8 @@ fn fold(global: &Global, args: Fold) -> Result<Outcome, Error> {
     };
     show(global, &query);
 
-    let (source, _symbols) = open(global, &args.profile)?;
-    let text = query::folded(source.profile(), &query)?;
+    let (source, symbols) = open(global, &args.profile)?;
+    let text = query::folded(source.profile(), &symbols, &query)?;
     let mut out = Out::new(global)?;
     out.text(&text)?;
     out.finish()?;
@@ -171,10 +183,8 @@ fn fold(global: &Global, args: Fold) -> Result<Outcome, Error> {
 
 /// Open the profile and the symbol source that names its frames.
 ///
-/// [`Symbols`] is a report today, not an input: rows read the names the
-/// profile already carries, and a sidecar or server can only add to them.
-/// It comes back so the caller has the source at hand when `tree` learns to
-/// annotate what the profile could not name.
+/// [`Symbols`] is an input to every query: a row groups by the name it
+/// resolves, which is the profile's own unless a sidecar overrides it.
 fn open(global: &Global, path: &Path) -> Result<(Source, Symbols), Error> {
     let source = Source::open(path)?;
     let symbols = symbols::attach(&source, global.symbols)?;

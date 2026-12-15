@@ -15,6 +15,7 @@ use winnow::{ModalResult, Parser};
 use winnow_args::ValueEnum;
 
 use crate::profile::{Error, Profile, Row, Sample, Weight};
+use crate::symbols::Symbols;
 
 /// The attribute rows are grouped by.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,8 +574,8 @@ pub struct DiffRow {
 }
 
 /// The rows of `query`, ordered and truncated.
-pub fn rows(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
-    let mut rows = fold(profile, query)?;
+pub fn rows(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Vec<Row>, Error> {
+    let mut rows = fold(profile, symbols, query)?;
     if let Some(limit) = query.limit {
         rows.truncate(limit);
     }
@@ -592,9 +593,9 @@ pub fn rows(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
 /// With a filter it is the sum of the rows the filter keeps, so a sample with
 /// no matching frame is in it nowhere and it can be less than the run's
 /// weight.
-pub fn total(profile: &Profile, query: &Query) -> Result<Row, Error> {
+pub fn total(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Row, Error> {
     // A limit trims the breakdown, not the total: every kept sample is summed.
-    let rows = fold(profile, query)?;
+    let rows = fold(profile, symbols, query)?;
     let mut total = Row {
         name: "total".to_owned(),
         self_weight: Weight::ZERO,
@@ -610,7 +611,7 @@ pub fn total(profile: &Profile, query: &Query) -> Result<Row, Error> {
 }
 
 /// Every group of `query`, ordered but not truncated.
-fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
+fn fold(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Vec<Row>, Error> {
     let mut groups: HashMap<&str, Row> = HashMap::new();
     for sample in profile.samples() {
         // A sample with a null stack has no frame to attribute, so it adds to
@@ -627,7 +628,7 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
             let Some(frame) = profile.stack_frame(stack) else {
                 continue;
             };
-            let name = group_name(profile, query.group_by, sample.thread, frame);
+            let name = group_name(profile, symbols, query.group_by, sample.thread, frame);
             let row = groups.entry(name).or_insert_with(|| Row {
                 name: name.to_owned(),
                 self_weight: Weight::ZERO,
@@ -657,9 +658,17 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
 }
 
 /// The name `frame` groups under, for the attribute `group_by` picks.
-fn group_name(profile: &Profile, group_by: GroupBy, thread: usize, frame: u32) -> &str {
+fn group_name<'a>(
+    profile: &'a Profile,
+    symbols: &'a Symbols,
+    group_by: GroupBy,
+    thread: usize,
+    frame: u32,
+) -> &'a str {
     match group_by {
-        GroupBy::Symbol => profile.frame_name(frame),
+        GroupBy::Symbol => symbols
+            .name(frame)
+            .unwrap_or_else(|| profile.frame_name(frame)),
         GroupBy::Dso => profile.frame_dso(frame),
         GroupBy::Thread => profile.thread_name(thread),
         GroupBy::Process => profile.thread_process(thread),
@@ -717,6 +726,7 @@ impl BuildNode {
 /// deterministic.
 pub fn tree(
     profile: &Profile,
+    symbols: &Symbols,
     query: &Query,
     direction: Direction,
     depth: usize,
@@ -756,7 +766,7 @@ pub fn tree(
             let Some(frame) = profile.stack_frame(pair.0) else {
                 continue;
             };
-            let name = group_name(profile, query.group_by, sample.thread, frame);
+            let name = group_name(profile, symbols, query.group_by, sample.thread, frame);
             let slot = match root_index.get(name) {
                 Some(&slot) => slot,
                 None => {
@@ -792,12 +802,12 @@ pub fn tree(
                 match direction {
                     Direction::Callees => {
                         for &callee in &callees[stack as usize] {
-                            add_child(&mut next, children, profile, query, thread, callee);
+                            add_child(&mut next, children, profile, symbols, query, thread, callee);
                         }
                     }
                     Direction::Callers => {
                         if let Some(parent) = profile.stack_parent(stack) {
-                            add_child(&mut next, children, profile, query, thread, parent);
+                            add_child(&mut next, children, profile, symbols, query, thread, parent);
                         }
                     }
                 }
@@ -860,7 +870,7 @@ pub fn tree(
                 let Some(frame) = profile.stack_frame(next_stack) else {
                     break;
                 };
-                let name = group_name(profile, query.group_by, sample.thread, frame);
+                let name = group_name(profile, symbols, query.group_by, sample.thread, frame);
                 match levels[level][index].children.get(name) {
                     Some(&child) => index = child,
                     None => break,
@@ -901,6 +911,7 @@ fn add_child(
     next: &mut Vec<BuildNode>,
     children: &mut HashMap<String, usize>,
     profile: &Profile,
+    symbols: &Symbols,
     query: &Query,
     thread: usize,
     stack: u32,
@@ -908,7 +919,7 @@ fn add_child(
     let Some(frame) = profile.stack_frame(stack) else {
         return;
     };
-    let name = group_name(profile, query.group_by, thread, frame);
+    let name = group_name(profile, symbols, query.group_by, thread, frame);
     let slot = match children.get(name) {
         Some(&slot) => slot,
         None => {
@@ -962,12 +973,12 @@ fn sort_tree_nodes(a: &TreeNode, b: &TreeNode) -> Ordering {
 /// convention), keeps only the frames the filter matches, and is named by
 /// `group_by`. Lines with the same path merge, and the lines are sorted, so
 /// the output is deterministic. The weight is written at full precision.
-pub fn folded(profile: &Profile, query: &Query) -> Result<String, Error> {
+pub fn folded(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<String, Error> {
     let mut paths: HashMap<String, Weight> = HashMap::new();
     for sample in profile.samples() {
         let mut names: Vec<&str> = Kept::new(profile, query, sample)
             .filter_map(|(_depth, stack)| profile.stack_frame(stack))
-            .map(|frame| group_name(profile, query.group_by, sample.thread, frame))
+            .map(|frame| group_name(profile, symbols, query.group_by, sample.thread, frame))
             .collect();
         if names.is_empty() {
             continue;
@@ -996,7 +1007,13 @@ pub fn folded(profile: &Profile, query: &Query) -> Result<String, Error> {
 /// on the other. Rows are sorted by `change` descending, then by name, so the
 /// output is deterministic. Ordering and any display threshold belong to the
 /// caller: a regression gate must see the rows the display threw away.
-pub fn diff(base: &Profile, new: &Profile, query: &Query) -> Result<Vec<DiffRow>, Error> {
+pub fn diff(
+    base: &Profile,
+    base_symbols: &Symbols,
+    new: &Profile,
+    new_symbols: &Symbols,
+    query: &Query,
+) -> Result<Vec<DiffRow>, Error> {
     if base.unit() != new.unit() {
         return Err(Error::Usage(format!(
             "the profiles count different units ({} and {})",
@@ -1004,8 +1021,8 @@ pub fn diff(base: &Profile, new: &Profile, query: &Query) -> Result<Vec<DiffRow>
             new.unit()
         )));
     }
-    let base_rows = fold(base, query)?;
-    let new_rows = fold(new, query)?;
+    let base_rows = fold(base, base_symbols, query)?;
+    let new_rows = fold(new, new_symbols, query)?;
     let base_by_name: HashMap<&str, Weight> = base_rows
         .iter()
         .map(|row| (row.name.as_str(), row.total_weight))
@@ -1072,8 +1089,12 @@ mod tests {
         read_profile(PROFILE.as_bytes()).unwrap()
     }
 
+    fn no_symbols() -> Symbols {
+        Symbols::default()
+    }
+
     fn rows_by(query: Query) -> Vec<(String, f64, f64, u64)> {
-        rows(&profile(), &query)
+        rows(&profile(), &no_symbols(), &query)
             .unwrap()
             .into_iter()
             .map(|row| {
@@ -1283,6 +1304,7 @@ mod tests {
         let names = |sort| {
             rows(
                 &profile,
+                &no_symbols(),
                 &Query {
                     sort,
                     ..Query::default()
@@ -1366,7 +1388,7 @@ mod tests {
             ..Query::default()
         };
         assert!(rows_by(query.clone()).is_empty());
-        let total = total(&profile(), &query).unwrap();
+        let total = total(&profile(), &no_symbols(), &query).unwrap();
         assert_eq!(total.self_weight, Weight::ZERO);
         assert_eq!(total.total_weight, Weight::ZERO);
         assert_eq!(total.samples, 0);
@@ -1387,7 +1409,7 @@ mod tests {
         )
         .unwrap();
         // Stack 2 is A, its caller 1 is B, whose caller 0 is A again.
-        let rows = rows(&profile, &Query::default()).unwrap();
+        let rows = rows(&profile, &no_symbols(), &Query::default()).unwrap();
         let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
         assert_eq!(row("A").self_weight, Weight::new(5.0));
         assert_eq!(row("A").total_weight, Weight::new(5.0));
@@ -1417,15 +1439,15 @@ mod tests {
         let offset = profile(r#""prefixOffset": [0, 1, 1]"#);
         let prefix = profile(r#""prefix": [null, 0, 1]"#);
         assert_eq!(
-            rows(&offset, &Query::default()).unwrap(),
-            rows(&prefix, &Query::default()).unwrap()
+            rows(&offset, &no_symbols(), &Query::default()).unwrap(),
+            rows(&prefix, &no_symbols(), &Query::default()).unwrap()
         );
     }
 
     #[test]
     fn total_sums_the_rows_without_grouping() {
         let profile = profile();
-        let total = total(&profile, &Query::default()).unwrap();
+        let total = total(&profile, &no_symbols(), &Query::default()).unwrap();
         assert_eq!(total.name, "total");
         assert_eq!(total.self_weight.get(), 6.0);
         // The inclusive footer: every sample counted once per stack depth.
@@ -1441,7 +1463,7 @@ mod tests {
             limit: Some(1),
             ..Query::default()
         };
-        let total = total(&profile(), &query).unwrap();
+        let total = total(&profile(), &no_symbols(), &query).unwrap();
         assert_eq!(total.self_weight.get(), 6.0);
         assert_eq!(total.total_weight.get(), 12.0);
         assert_eq!(total.samples, 3);
@@ -1465,8 +1487,12 @@ mod tests {
         assert_eq!(profile.total_weight(), Weight::new(5.0));
         assert_eq!(profile.sample_count(), 1);
         // ...but it has no frame to attribute, so it makes no row.
-        assert!(rows(&profile, &Query::default()).unwrap().is_empty());
-        let total = total(&profile, &Query::default()).unwrap();
+        assert!(
+            rows(&profile, &no_symbols(), &Query::default())
+                .unwrap()
+                .is_empty()
+        );
+        let total = total(&profile, &no_symbols(), &Query::default()).unwrap();
         assert_eq!(total.self_weight, Weight::ZERO);
         assert_eq!(total.total_weight, Weight::ZERO);
     }
@@ -1489,10 +1515,10 @@ mod tests {
             filter: Some(Filter::parse("name == main").unwrap()),
             ..Query::default()
         };
-        assert!(rows(&profile, &query).unwrap().is_empty());
-        assert_eq!(folded(&profile, &query).unwrap(), "");
+        assert!(rows(&profile, &no_symbols(), &query).unwrap().is_empty());
+        assert_eq!(folded(&profile, &no_symbols(), &query).unwrap(), "");
         assert!(
-            tree(&profile, &query, Direction::Callees, 3)
+            tree(&profile, &no_symbols(), &query, Direction::Callees, 3)
                 .unwrap()
                 .roots
                 .is_empty()
@@ -1516,16 +1542,29 @@ mod tests {
         assert_eq!(profile.sample_count(), 0);
         assert_eq!(profile.thread_count(), 0);
         assert_eq!(profile.total_weight(), Weight::ZERO);
-        assert!(rows(&profile, &Query::default()).unwrap().is_empty());
-        let total = total(&profile, &Query::default()).unwrap();
+        assert!(
+            rows(&profile, &no_symbols(), &Query::default())
+                .unwrap()
+                .is_empty()
+        );
+        let total = total(&profile, &no_symbols(), &Query::default()).unwrap();
         assert_eq!(total.name, "total");
         assert_eq!(total.total_weight, Weight::ZERO);
-        assert_eq!(folded(&profile, &Query::default()).unwrap(), "");
+        assert_eq!(
+            folded(&profile, &no_symbols(), &Query::default()).unwrap(),
+            ""
+        );
         assert!(
-            tree(&profile, &Query::default(), Direction::Callees, 3)
-                .unwrap()
-                .roots
-                .is_empty()
+            tree(
+                &profile,
+                &no_symbols(),
+                &Query::default(),
+                Direction::Callees,
+                3
+            )
+            .unwrap()
+            .roots
+            .is_empty()
         );
     }
 
@@ -1547,17 +1586,23 @@ mod tests {
             filter: Some(Filter::parse("name == root or name == leaf").unwrap()),
             ..Query::default()
         };
-        assert_eq!(folded(&profile, &query).unwrap(), "root 2\nroot;leaf 5\n");
+        assert_eq!(
+            folded(&profile, &no_symbols(), &query).unwrap(),
+            "root 2\nroot;leaf 5\n"
+        );
         let self_query = Query {
             self_time: true,
             ..query.clone()
         };
-        assert_eq!(folded(&profile, &self_query).unwrap(), "leaf 5\nroot 2\n");
+        assert_eq!(
+            folded(&profile, &no_symbols(), &self_query).unwrap(),
+            "leaf 5\nroot 2\n"
+        );
         let none = Query {
             filter: Some(Filter::parse("name == absent").unwrap()),
             ..Query::default()
         };
-        assert_eq!(folded(&profile, &none).unwrap(), "");
+        assert_eq!(folded(&profile, &no_symbols(), &none).unwrap(), "");
     }
 
     fn diff_profile(names: &[&str], weights: &[f64]) -> crate::profile::Profile {
@@ -1596,7 +1641,7 @@ mod tests {
             &["grown", "shrunk", "only_new", "flat"],
             &[8.0, 3.0, 5.0, 4.0],
         );
-        let rows = diff(&base, &new, &Query::default()).unwrap();
+        let rows = diff(&base, &no_symbols(), &new, &no_symbols(), &Query::default()).unwrap();
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["only_new", "grown", "flat", "only_base", "shrunk"]);
         let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
@@ -1632,7 +1677,13 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            diff(&profile(), &empty, &Query::default()),
+            diff(
+                &profile(),
+                &no_symbols(),
+                &empty,
+                &no_symbols(),
+                &Query::default()
+            ),
             Err(Error::Usage(_))
         ));
     }
@@ -1665,7 +1716,14 @@ mod tests {
             filter: Some(Filter::parse("name == A").unwrap()),
             ..Query::default()
         };
-        let tree = tree(&tree_profile(), &query, Direction::Callees, 2).unwrap();
+        let tree = tree(
+            &tree_profile(),
+            &no_symbols(),
+            &query,
+            Direction::Callees,
+            2,
+        )
+        .unwrap();
         assert_eq!(tree.roots.len(), 1);
         let root = &tree.roots[0];
         assert_eq!(root.name, "A");
@@ -1694,7 +1752,14 @@ mod tests {
             filter: Some(Filter::parse("name == C").unwrap()),
             ..Query::default()
         };
-        let tree = tree(&tree_profile(), &query, Direction::Callers, 2).unwrap();
+        let tree = tree(
+            &tree_profile(),
+            &no_symbols(),
+            &query,
+            Direction::Callers,
+            2,
+        )
+        .unwrap();
         assert_eq!(tree.roots.len(), 1);
         let root = &tree.roots[0];
         assert_eq!(root.name, "C");
@@ -1712,7 +1777,14 @@ mod tests {
 
     #[test]
     fn a_tree_with_no_filter_starts_at_the_stack_roots() {
-        let tree = tree(&tree_profile(), &Query::default(), Direction::Callees, 0).unwrap();
+        let tree = tree(
+            &tree_profile(),
+            &no_symbols(),
+            &Query::default(),
+            Direction::Callees,
+            0,
+        )
+        .unwrap();
         assert_eq!(tree.roots.len(), 1);
         assert_eq!(tree.roots[0].name, "A");
         assert_eq!(tree.roots[0].total_weight, Weight::new(8.0));
@@ -1739,7 +1811,7 @@ mod tests {
             ..Query::default()
         };
         // A depth far past the chain must terminate at the root of the stack.
-        let tree = tree(&profile, &query, Direction::Callers, 100).unwrap();
+        let tree = tree(&profile, &no_symbols(), &query, Direction::Callers, 100).unwrap();
         assert_eq!(tree.roots.len(), 1);
         let root = &tree.roots[0];
         assert_eq!(root.name, "A");

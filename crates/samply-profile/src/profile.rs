@@ -5,6 +5,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use debugid::DebugId;
 use json_slabs::{ParsedFile, SlabPlaceholder};
 use serde_json::Value;
 
@@ -122,10 +123,12 @@ pub struct Profile {
     frames: Vec<Frame>,
     /// `stackTable`, with each parent resolved once at load time.
     stacks: Vec<Stack>,
-    /// `libs[].name`.
-    libs: Vec<Option<String>>,
+    /// `libs[]`, index-stable with `frameTable.lib`.
+    libs: Vec<Lib>,
     /// `meta.categories[].name`.
     categories: Vec<Option<String>>,
+    /// `meta.symbolicated`: whether the profile's names are already complete.
+    symbolicated: bool,
     /// `threads[]`, named the way a row groups them.
     threads: Vec<Thread>,
     /// Every sample, in file order.
@@ -177,15 +180,21 @@ impl Profile {
 
     /// The symbol name of `frame`, or `"[unknown]"`.
     pub(crate) fn frame_name(&self, frame: u32) -> &str {
-        let Some(frame) = self.frames.get(frame as usize) else {
-            return UNKNOWN;
-        };
+        self.frame_own_name(frame).unwrap_or(UNKNOWN)
+    }
+
+    /// The name the profile's own tables give `frame`, when they give one.
+    ///
+    /// The same lookup as [`Profile::frame_name`], without the `[unknown]`
+    /// placeholder: a symbol source needs to tell "no name" from a name that
+    /// happens to look like the placeholder.
+    pub(crate) fn frame_own_name(&self, frame: u32) -> Option<&str> {
+        let frame = self.frames.get(frame as usize)?;
         frame
             .func
             .and_then(|func| self.funcs.get(func as usize).copied().flatten())
             .and_then(|name| self.strings.get(name as usize))
             .and_then(|name| name.as_deref())
-            .unwrap_or(UNKNOWN)
     }
 
     /// The library or executable of `frame`, or `"[unknown]"`.
@@ -199,8 +208,50 @@ impl Profile {
         frame
             .lib
             .and_then(|lib| self.libs.get(lib as usize))
-            .and_then(|lib| lib.as_deref())
+            .and_then(|lib| lib.name.as_deref())
             .unwrap_or(UNKNOWN)
+    }
+
+    /// The image-relative address of `frame`, when it has one.
+    ///
+    /// Only meaningful with `frameTable.flags` bit `hasAddress`, which is why
+    /// the reader stores it only for such a frame. The value is the raw bit
+    /// pattern of the column: an `Int32` slab may hold a negative number for an
+    /// address above `i32::MAX`, and that is an address, not a missing cell.
+    pub(crate) fn frame_address(&self, frame: u32) -> Option<u32> {
+        self.frames.get(frame as usize)?.address
+    }
+
+    /// The `libs` index of `frame`, when it has one.
+    pub(crate) fn frame_lib(&self, frame: u32) -> Option<u32> {
+        self.frames.get(frame as usize)?.lib
+    }
+
+    /// Whether `frame` is an inlined frame rather than a real stack frame.
+    pub(crate) fn frame_is_inlined(&self, frame: u32) -> bool {
+        self.frames
+            .get(frame as usize)
+            .is_some_and(|frame| frame.flags & FLAG_IS_INLINED != 0)
+    }
+
+    /// The [`DebugId`] of `lib`, parsed from its breakpad id.
+    ///
+    /// The profile spells it as breakpad text and a `.syms.json` spells the
+    /// same id hyphenated, so the caller parses once here rather than compare
+    /// strings.
+    pub(crate) fn lib_debug_id(&self, lib: u32) -> Option<DebugId> {
+        let lib = self.libs.get(lib as usize)?;
+        DebugId::from_breakpad(lib.breakpad_id.as_deref()?).ok()
+    }
+
+    /// How many entries `libs` holds.
+    pub(crate) fn lib_count(&self) -> usize {
+        self.libs.len()
+    }
+
+    /// Whether the profile says its names are already complete.
+    pub fn symbolicated(&self) -> bool {
+        self.symbolicated
     }
 
     /// The category of `frame`, or `"[unknown]"`.
@@ -243,11 +294,6 @@ impl Profile {
     /// How many nodes the profile's `stackTable` holds.
     pub(crate) fn stack_count(&self) -> usize {
         self.stacks.len()
-    }
-
-    /// Whether the profile's own tables name `frame`.
-    pub(crate) fn frame_has_name(&self, frame: u32) -> bool {
-        self.frame_name(frame) != UNKNOWN
     }
 }
 
@@ -384,7 +430,9 @@ const UNKNOWN: &str = "[unknown]";
 const JSLB_MAGIC: &[u8] = b"\xDC\xDFJSLB";
 
 // The bits of `frameTable.flags` this reader uses (processed profile v71+).
-// The rest (inlined, native symbol, line, column) do not change a row.
+// The rest (native symbol, line, column) do not change a row, but `inlined`
+// does change which frame a name may be overridden on.
+const FLAG_IS_INLINED: u8 = 1 << 0;
 const FLAG_HAS_ADDRESS: u8 = 1 << 1;
 const FLAG_HAS_CATEGORY: u8 = 1 << 2;
 
@@ -398,9 +446,28 @@ struct Frame {
     func: Option<u32>,
     lib: Option<u32>,
     category: Option<u32>,
-    /// `frameTable.flags`, which says whether `lib` and `category` mean
-    /// anything.
+    /// `frameTable.address`, the image-relative address, when the frame has
+    /// one.
+    address: Option<u32>,
+    /// `frameTable.flags`, which says whether `lib`, `category` and `address`
+    /// mean anything, and whether this is an inlined frame.
     flags: u8,
+}
+
+/// One library, index-stable with `frameTable.lib`.
+///
+/// Every field is optional in the format: a library can be known only by its
+/// path, and `breakpadId` is what a symbol source matches on.
+#[derive(Debug, Clone)]
+struct Lib {
+    name: Option<String>,
+    /// Kept for the symbol server, which matches a module by its debug name.
+    #[allow(dead_code)]
+    debug_name: Option<String>,
+    breakpad_id: Option<String>,
+    /// Kept for the symbol server, which confirms a module by its code id.
+    #[allow(dead_code)]
+    code_id: Option<String>,
 }
 
 /// One stack node: a frame and its caller.
@@ -784,6 +851,10 @@ impl<'a> Reader<'a> {
             Some(value) => Some(self.ints(value, "frameTable.category")?),
             None => None,
         };
+        let addresses = match self.get("shared.frameTable.address") {
+            Some(value) => Some(self.ints(value, "frameTable.address")?),
+            None => None,
+        };
         let flags = match self.get("shared.frameTable.flags") {
             Some(value) => Some(self.ints(value, "frameTable.flags")?),
             None => None,
@@ -799,6 +870,7 @@ impl<'a> Reader<'a> {
         for (path, column) in [
             ("frameTable.lib", &libs),
             ("frameTable.category", &categories),
+            ("frameTable.address", &addresses),
             ("frameTable.flags", &flags),
         ] {
             if let Some(column) = column
@@ -853,10 +925,23 @@ impl<'a> Reader<'a> {
             } else {
                 None
             };
+            // An address is not an index: it is kept as the bit pattern of the
+            // column. A negative `i32` slab entry is the high half of the
+            // address space, not a missing value, so `as u32` is the
+            // reinterpretation and never a check for "absent".
+            let address = if has_address {
+                addresses
+                    .as_ref()
+                    .and_then(|column| column[index])
+                    .map(|value| value as u32)
+            } else {
+                None
+            };
             frames.push(Frame {
                 func,
                 lib,
                 category,
+                address,
                 flags,
             });
         }
@@ -1002,6 +1087,11 @@ impl<'a> Reader<'a> {
                 .map_err(|error| Error::Format(format!("meta.interval: {error}")))?,
             None => Duration::ZERO,
         };
+
+        let symbolicated = self
+            .get("meta.symbolicated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let strings = self.strings("shared.stringArray")?;
         let (funcs, func_count) = self.funcs(strings.len())?;
@@ -1153,12 +1243,13 @@ impl<'a> Reader<'a> {
             stacks,
             libs,
             categories,
+            symbolicated,
             threads,
             samples,
         })
     }
 
-    fn libs(&self) -> Result<Vec<Option<String>>, Error> {
+    fn libs(&self) -> Result<Vec<Lib>, Error> {
         let Some(value) = self.get("libs") else {
             return Ok(Vec::new());
         };
@@ -1166,9 +1257,16 @@ impl<'a> Reader<'a> {
         let array = value
             .as_array()
             .ok_or_else(|| Error::Format("libs is not an array".to_owned()))?;
+        let field =
+            |lib: &Value, name: &str| lib.get(name).and_then(Value::as_str).map(str::to_owned);
         Ok(array
             .iter()
-            .map(|lib| lib.get("name").and_then(Value::as_str).map(str::to_owned))
+            .map(|lib| Lib {
+                name: field(lib, "name"),
+                debug_name: field(lib, "debugName"),
+                breakpad_id: field(lib, "breakpadId"),
+                code_id: field(lib, "codeId"),
+            })
             .collect())
     }
 
@@ -1283,6 +1381,8 @@ fn check_acyclic(parents: &[Option<u32>]) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr as _;
+
     use super::*;
 
     const OUT_JSON: &[u8] = include_bytes!("../tests/fixtures/out.json");
@@ -1669,6 +1769,51 @@ mod tests {
             matches!(&error, Error::Format(message) if message.contains("frameTable.category")),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_address_is_a_bit_pattern_and_only_counts_with_has_address() {
+        let profile = read(
+            r#"{
+                "shared": {
+                    "stackTable": {"length": 2, "prefixOffset": [0, 0], "frame": [0, 1]},
+                    "frameTable": {"length": 2, "flags": [2, 0], "func": [0, 1], "address": [-1, 4660]},
+                    "funcTable": {"length": 2, "name": [0, 1]},
+                    "stringArray": ["main", "other"]
+                },
+                "threads": []
+            }"#,
+        )
+        .unwrap();
+        // An Int32 slab writes 0xffffffff as -1; it is an address, not a hole.
+        assert_eq!(profile.frame_address(0), Some(u32::MAX));
+        // Without the hasAddress bit the column is not a reference at all.
+        assert_eq!(profile.frame_address(1), None);
+    }
+
+    #[test]
+    fn a_lib_keeps_its_breakpad_id_and_meta_says_symbolicated() {
+        let debug_id = DebugId::from_str("dfb8e43a-f242-3d73-a453-aeb6a777ef75").unwrap();
+        let breakpad = debug_id.breakpad().to_string();
+        let profile = read(&format!(
+            r#"{{
+                "meta": {{"symbolicated": true}},
+                "libs": [{{"name": "libx.so", "debugName": "libx.so", "breakpadId": "{breakpad}", "codeId": "abc"}}],
+                "shared": {{
+                    "stackTable": {{"length": 1, "prefixOffset": [0], "frame": [0]}},
+                    "frameTable": {{"length": 1, "flags": [2], "func": [0], "lib": [0], "address": [4660]}},
+                    "funcTable": {{"length": 1, "name": [0]}},
+                    "stringArray": ["main"]
+                }},
+                "threads": []
+            }}"#
+        ))
+        .unwrap();
+        assert!(profile.symbolicated());
+        assert_eq!(profile.frame_dso(0), "libx.so");
+        // The profile's breakpad spelling and the sidecar's display spelling
+        // are one id once parsed.
+        assert_eq!(profile.lib_debug_id(0), Some(debug_id));
     }
 
     #[test]
