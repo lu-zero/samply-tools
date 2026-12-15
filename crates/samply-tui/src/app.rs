@@ -37,6 +37,8 @@ pub struct App {
     viewport: usize,
     /// The filter line being typed, when `/` was pressed.
     editing: Option<String>,
+    /// The filters before each zoom, so Esc can pop back.
+    history: Vec<Option<Filter>>,
     /// A one-line note: a bad filter, a reload, the keys.
     message: Option<String>,
 }
@@ -57,6 +59,7 @@ impl App {
             offset: 0,
             viewport: 10,
             editing: None,
+            history: Vec::new(),
             message: None,
         };
         app.reload();
@@ -109,7 +112,17 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc => {
+                // Leaving a zoom goes back one level; at the top it quits.
+                if let Some(previous) = self.history.pop() {
+                    self.query.filter = previous;
+                    self.reload();
+                } else {
+                    return true;
+                }
+            }
+            KeyCode::Enter => self.zoom(),
             KeyCode::Char('j') | KeyCode::Down => self.select(self.selected + 1),
             KeyCode::Char('k') | KeyCode::Up => self.select(self.selected.saturating_sub(1)),
             KeyCode::PageDown => self.select(self.selected + self.viewport.max(1)),
@@ -141,11 +154,28 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.query.filter = None;
+                self.history.clear();
                 self.reload();
             }
             _ => {}
         }
         false
+    }
+
+    /// Keep only the selected row's name, remembering where to pop back to.
+    fn zoom(&mut self) {
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let text = format!("name == \"{}\"", escape(&row.name));
+        match Filter::parse(&text) {
+            Ok(filter) => {
+                self.history.push(self.query.filter.clone());
+                self.query.filter = Some(filter);
+                self.reload();
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
     }
 
     /// Parse and apply a filter line, keeping the old one on a syntax error.
@@ -254,6 +284,18 @@ impl App {
     }
 }
 
+/// `text` as a double-quoted filter value: backslash and quote escaped.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\\' || c == '"' {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 fn sort_name(sort: SortKey) -> &'static str {
     match sort {
         SortKey::Total => "total",
@@ -271,6 +313,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    use samply_profile::Fields;
     use samply_profile::profile::Source;
     use samply_profile::symbols;
 
@@ -361,6 +404,33 @@ mod tests {
         assert!(!press(&mut app, KeyCode::Esc));
         assert!(app.editing.is_none());
         assert!(press(&mut app, KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn enter_zooms_into_the_selected_frame_and_esc_pops() {
+        let mut app = app();
+        let name = app.rows[0].name.clone();
+        assert!(!press(&mut app, KeyCode::Enter));
+        assert_eq!(app.rows.len(), 1, "{:?}", app.rows);
+        assert_eq!(app.rows[0].name, name);
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert!(app.rows.len() > 1);
+        // At the top level Esc quits.
+        assert!(press(&mut app, KeyCode::Esc));
+    }
+
+    #[test]
+    fn a_name_with_quotes_is_escaped_into_a_filter_that_parses_back() {
+        let name = "weird \" name\\here";
+        assert_eq!(escape(name), "weird \\\" name\\\\here");
+        let filter = Filter::parse(&format!("name == \"{}\"", escape(name))).unwrap();
+        assert!(filter.matches(Fields {
+            name,
+            dso: "",
+            thread: "",
+            process: "",
+            category: "",
+        }));
     }
 
     #[test]
