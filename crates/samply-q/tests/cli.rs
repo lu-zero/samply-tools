@@ -88,13 +88,30 @@ fn an_unreadable_profile_is_exit_two_and_names_the_file() {
 }
 
 #[test]
-fn a_hole_says_what_is_missing_and_exits_two() {
+fn a_bad_filter_is_exit_two_and_quotes_the_text() {
     let profile = fixture("out.jslb");
-    let output = samply_q(&["tree", profile.to_str().unwrap()]);
+    let output = samply_q(&["top", "--match", "name =~", profile.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr(&output).contains("not implemented yet: expanding a call tree"),
-        "{}",
-        stderr(&output)
-    );
+    let error = stderr(&output);
+    assert!(error.contains("name =~"), "{error}");
+}
+
+#[test]
+fn a_tree_indents_children_under_their_caller() {
+    let profile = fixture("out.jslb");
+    let output = samply_q(&[
+        "tree",
+        "--match",
+        "name == \"main\"",
+        "--depth",
+        "1",
+        profile.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "header, main, idle, work: {lines:?}");
+    assert!(lines[1].ends_with("main"), "{}", lines[1]);
+    assert!(lines[2].contains("    idle"), "{}", lines[2]);
+    assert!(lines[3].contains("    work"), "{}", lines[3]);
 }
