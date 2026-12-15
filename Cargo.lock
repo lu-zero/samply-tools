@@ -90,6 +90,7 @@ dependencies = [
  "flate2",
  "json-slabs",
  "serde_json",
+ "winnow",
  "winnow-args",
 ]
 

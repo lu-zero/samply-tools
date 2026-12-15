@@ -240,6 +240,11 @@ impl Profile {
         self.frames.len()
     }
 
+    /// How many nodes the profile's `stackTable` holds.
+    pub(crate) fn stack_count(&self) -> usize {
+        self.stacks.len()
+    }
+
     /// Whether the profile's own tables name `frame`.
     pub(crate) fn frame_has_name(&self, frame: u32) -> bool {
         self.frame_name(frame) != UNKNOWN

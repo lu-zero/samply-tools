@@ -20,5 +20,5 @@ pub mod symbols;
 
 pub use cli::{HumanDuration, Percent, completion_shell};
 pub use profile::{Error, Profile, Row, Source, Unit, Weight};
-pub use query::{DiffRow, Direction, Filter, GroupBy, Query, SortKey, Tree, TreeNode};
+pub use query::{DiffRow, Direction, Fields, Filter, GroupBy, Query, SortKey, Tree, TreeNode};
 pub use symbols::{Coverage, SymbolMode, Symbols};

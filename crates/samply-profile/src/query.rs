@@ -6,11 +6,15 @@
 //! definition.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use winnow::combinator::{alt, cut_err, delimited, eof, opt, preceded, separated_foldl1};
+use winnow::error::{ContextError, ErrMode, StrContext, StrContextValue};
+use winnow::token::{any, literal, take_while};
+use winnow::{ModalResult, Parser};
 use winnow_args::ValueEnum;
 
-use crate::profile::{Error, Profile, Row, Weight};
+use crate::profile::{Error, Profile, Row, Sample, Weight};
 
 /// The attribute rows are grouped by.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,30 +70,359 @@ pub enum Direction {
     Callers,
 }
 
+/// The attributes a filter can test, one value per frame.
+///
+/// This is what the grammar sees; it knows nothing about [`Profile`].
+#[derive(Debug, Clone, Copy)]
+pub struct Fields<'a> {
+    /// The function name.
+    pub name: &'a str,
+    /// The library or executable.
+    pub dso: &'a str,
+    /// The thread that was running.
+    pub thread: &'a str,
+    /// The process the thread belongs to.
+    pub process: &'a str,
+    /// The category the frame carries.
+    pub category: &'a str,
+}
+
 /// A filter expression, such as `name =~ /malloc/ and dso == "libc.so.6"`.
+///
+/// The grammar is:
+///
+/// ```text
+/// expr   := or
+/// or     := and ("or" and)*
+/// and    := not ("and" not)*
+/// not    := "not" not | atom
+/// atom   := "(" expr ")" | field op value
+/// field  := name | dso | thread | process | category
+/// op     := "==" | "!=" | "=~" | "!~"
+/// value  := "..." (double-quoted, \" and \\ escapes) | /.../ | bare-word
+/// ```
+///
+/// `=~` and `!~` mean *contains* and *does not contain*: plain,
+/// case-sensitive text, **not** a regular expression. `==` and `!=` compare
+/// the whole value exactly. A `/.../` value runs to the first unescaped `/`
+/// (with `\/` and `\\` escapes); a bare word runs to whitespace, `(`, `)` or
+/// `"`, and cannot start with `/` or `"` (use the quoted forms for those).
+/// Precedence is `not`, then `and`, then `or`, and parentheses override it.
 ///
 /// Named `Filter` rather than `Match` because `match` is a keyword in every
 /// language the grammar will be written in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
     text: String,
+    expr: Expr,
 }
 
 impl Filter {
     /// Parse `text`.
     ///
-    /// TODO: the grammar. Until it exists this keeps the text as typed, which
-    /// is enough for the command line to hand a filter to the engine and for
-    /// error messages to quote what was asked for.
+    /// A malformed expression is an [`Error::Usage`] naming the text, where
+    /// it failed, and what was expected there.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        Ok(Self {
-            text: text.to_owned(),
-        })
+        let mut input = text;
+        let parsed = (or_expr, winnow::ascii::multispace0, eof)
+            .map(|(expr, _, _)| expr)
+            .parse_next(&mut input);
+        match parsed {
+            Ok(expr) => Ok(Self {
+                text: text.to_owned(),
+                expr,
+            }),
+            Err(error) => Err(usage_error(text, input, &error)),
+        }
+    }
+
+    /// Whether `fields` satisfies the expression.
+    pub fn matches(&self, fields: Fields<'_>) -> bool {
+        self.expr.matches(fields)
     }
 
     /// The expression as typed.
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+}
+
+/// One parsed filter expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Expr {
+    Test { field: Field, op: Op, value: String },
+    Not(Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+}
+
+impl Expr {
+    fn matches(&self, fields: Fields<'_>) -> bool {
+        match self {
+            Expr::Test { field, op, value } => {
+                let actual = field.read(fields);
+                let value = value.as_str();
+                match op {
+                    Op::Eq => actual == value,
+                    Op::Ne => actual != value,
+                    Op::Contains => actual.contains(value),
+                    Op::NotContains => !actual.contains(value),
+                }
+            }
+            Expr::Not(inner) => !inner.matches(fields),
+            Expr::And(left, right) => left.matches(fields) && right.matches(fields),
+            Expr::Or(left, right) => left.matches(fields) || right.matches(fields),
+        }
+    }
+}
+
+/// An attribute a filter can test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Dso,
+    Thread,
+    Process,
+    Category,
+}
+
+impl Field {
+    fn read(self, fields: Fields<'_>) -> &str {
+        match self {
+            Field::Name => fields.name,
+            Field::Dso => fields.dso,
+            Field::Thread => fields.thread,
+            Field::Process => fields.process,
+            Field::Category => fields.category,
+        }
+    }
+}
+
+/// How a test compares a field to its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `=~`, contains
+    Contains,
+    /// `!~`, does not contain
+    NotContains,
+}
+
+fn or_expr(input: &mut &str) -> ModalResult<Expr> {
+    separated_foldl1(and_expr, keyword("or"), |left, _, right| {
+        Expr::Or(Box::new(left), Box::new(right))
+    })
+    .parse_next(input)
+}
+
+fn and_expr(input: &mut &str) -> ModalResult<Expr> {
+    separated_foldl1(not_expr, keyword("and"), |left, _, right| {
+        Expr::And(Box::new(left), Box::new(right))
+    })
+    .parse_next(input)
+}
+
+fn not_expr(input: &mut &str) -> ModalResult<Expr> {
+    alt((
+        preceded(keyword("not"), not_expr).map(|inner| Expr::Not(Box::new(inner))),
+        atom,
+    ))
+    .parse_next(input)
+}
+
+fn atom(input: &mut &str) -> ModalResult<Expr> {
+    alt((paren, field_expr))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "a field, `not`, or `(`",
+        )))
+        .parse_next(input)
+}
+
+fn paren(input: &mut &str) -> ModalResult<Expr> {
+    preceded(
+        spaced('('),
+        // Once the `(` is seen the expression is the only thing this can be,
+        // so a failure inside is reported there rather than backtracked into
+        // "not a field".
+        cut_err((
+            or_expr,
+            spaced(')').context(StrContext::Expected(StrContextValue::Description("`)`"))),
+        ))
+        .map(|(expr, _)| expr),
+    )
+    .parse_next(input)
+}
+
+fn field_expr(input: &mut &str) -> ModalResult<Expr> {
+    let field = field.parse_next(input)?;
+    let op = operator.parse_next(input)?;
+    let value = value.parse_next(input)?;
+    Ok(Expr::Test { field, op, value })
+}
+
+fn field(input: &mut &str) -> ModalResult<Field> {
+    alt((
+        keyword("name").value(Field::Name),
+        keyword("dso").value(Field::Dso),
+        keyword("thread").value(Field::Thread),
+        keyword("process").value(Field::Process),
+        keyword("category").value(Field::Category),
+    ))
+    .parse_next(input)
+}
+
+fn operator(input: &mut &str) -> ModalResult<Op> {
+    delimited(
+        winnow::ascii::multispace0,
+        alt((
+            literal("==").value(Op::Eq),
+            literal("!=").value(Op::Ne),
+            literal("=~").value(Op::Contains),
+            literal("!~").value(Op::NotContains),
+        )),
+        winnow::ascii::multispace0,
+    )
+    .context(StrContext::Expected(StrContextValue::Description(
+        "one of `==`, `!=`, `=~`, `!~`",
+    )))
+    .parse_next(input)
+}
+
+fn value(input: &mut &str) -> ModalResult<String> {
+    alt((quoted, slash, bare))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "a value",
+        )))
+        .parse_next(input)
+}
+
+/// A `"..."` value: `\"` and `\\` are the escapes, and any other backslash is
+/// literal.
+fn quoted(input: &mut &str) -> ModalResult<String> {
+    winnow::ascii::multispace0.parse_next(input)?;
+    '"'.parse_next(input)?;
+    let mut value = String::new();
+    loop {
+        match any.parse_next(input)? {
+            '"' => break,
+            '\\' => match opt(any).parse_next(input)? {
+                Some('"') => value.push('"'),
+                Some('\\') => value.push('\\'),
+                Some(other) => {
+                    value.push('\\');
+                    value.push(other);
+                }
+                None => return Err(ErrMode::Backtrack(ContextError::new())),
+            },
+            c => value.push(c),
+        }
+    }
+    winnow::ascii::multispace0.parse_next(input)?;
+    Ok(value)
+}
+
+/// A `/.../` value: it runs to the first unescaped `/`, and `\/` and `\\` are
+/// the escapes. Any other backslash is literal.
+fn slash(input: &mut &str) -> ModalResult<String> {
+    winnow::ascii::multispace0.parse_next(input)?;
+    '/'.parse_next(input)?;
+    let mut value = String::new();
+    loop {
+        match any.parse_next(input)? {
+            '/' => break,
+            '\\' => match opt(any).parse_next(input)? {
+                Some('/') => value.push('/'),
+                Some('\\') => value.push('\\'),
+                Some(other) => {
+                    value.push('\\');
+                    value.push(other);
+                }
+                None => return Err(ErrMode::Backtrack(ContextError::new())),
+            },
+            c => value.push(c),
+        }
+    }
+    winnow::ascii::multispace0.parse_next(input)?;
+    Ok(value)
+}
+
+/// A bare value: everything up to whitespace, `(`, `)` or `"`.
+fn bare(input: &mut &str) -> ModalResult<String> {
+    winnow::ascii::multispace0.parse_next(input)?;
+    let word = take_while(1.., |c: char| {
+        !c.is_whitespace() && !matches!(c, '(' | ')' | '"')
+    })
+    .parse_next(input)?;
+    // A leading `/` or `"` belongs to the other two forms; letting it fall
+    // through here would turn an unterminated `/.../` into a bare word.
+    if word.starts_with('/') || word.starts_with('"') {
+        return Err(ErrMode::Backtrack(ContextError::new()));
+    }
+    winnow::ascii::multispace0.parse_next(input)?;
+    Ok(word.to_owned())
+}
+
+/// A keyword, with a word boundary so `or` does not match the `or` of `orange`.
+fn keyword<'i>(word: &'static str) -> impl Parser<&'i str, &'i str, ErrMode<ContextError>> {
+    move |input: &mut &'i str| -> ModalResult<&'i str> {
+        winnow::ascii::multispace0.parse_next(input)?;
+        let rest = *input;
+        let matched = literal(word).parse_next(input)?;
+        if input
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            *input = rest;
+            return Err(ErrMode::Backtrack(ContextError::new()));
+        }
+        winnow::ascii::multispace0.parse_next(input)?;
+        Ok(matched)
+    }
+}
+
+/// `parser` with optional whitespace on either side.
+fn spaced<'i>(
+    parser: impl Parser<&'i str, char, ErrMode<ContextError>>,
+) -> impl Parser<&'i str, char, ErrMode<ContextError>> {
+    delimited(
+        winnow::ascii::multispace0,
+        parser,
+        winnow::ascii::multispace0,
+    )
+}
+
+/// Turn a parse failure into a usage error naming the text and the place.
+fn usage_error(text: &str, rest: &str, error: &ErrMode<ContextError>) -> Error {
+    let at = text.len().saturating_sub(rest.len());
+    // `rest` is always a suffix of `text`, but a malformed input must never
+    // panic on the way to an error message.
+    let near = text.get(at..).unwrap_or("");
+    let word: String = near
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(24)
+        .collect();
+    let found = if word.is_empty() {
+        "unexpected end of input".to_owned()
+    } else {
+        format!("unexpected `{word}`")
+    };
+    let expected = match error {
+        ErrMode::Backtrack(context) | ErrMode::Cut(context) => context.to_string(),
+        ErrMode::Incomplete(_) => String::new(),
+    };
+    if expected.is_empty() {
+        Error::Usage(format!("filter `{text}`: {found} at byte {at}"))
+    } else {
+        Error::Usage(format!(
+            "filter `{text}`: {found} at byte {at} ({expected})"
+        ))
     }
 }
 
@@ -111,6 +444,15 @@ pub struct Query {
     /// How many to keep, after ordering.
     pub limit: Option<usize>,
     /// Which frames count at all.
+    ///
+    /// A filter selects *frames*, not samples. Walking a sample from its
+    /// innermost frame to the root, frames that do not match are skipped:
+    /// `self_weight` goes to the innermost matching frame, `total_weight` to
+    /// every matching frame's group (once per group), and a sample with no
+    /// matching frame contributes to no row. With `self_time`, the walk stops
+    /// after the innermost matching frame. `=~` and `!~` test that a field
+    /// contains the text; they are not regular expressions, and matching is
+    /// case-sensitive.
     pub filter: Option<Filter>,
 }
 
@@ -122,6 +464,75 @@ impl Default for Query {
             sort: SortKey::Total,
             limit: None,
             filter: None,
+        }
+    }
+}
+
+impl Query {
+    /// Whether `frame`, seen on `thread`, is kept by the filter.
+    fn matches_frame(&self, profile: &Profile, thread: usize, frame: u32) -> bool {
+        let Some(filter) = &self.filter else {
+            return true;
+        };
+        filter.matches(Fields {
+            name: profile.frame_name(frame),
+            dso: profile.frame_dso(frame),
+            thread: profile.thread_name(thread),
+            process: profile.thread_process(thread),
+            category: profile.frame_category(frame),
+        })
+    }
+}
+
+/// The stack nodes of one sample that a query keeps, innermost first.
+///
+/// This is the one definition of what a filter does to a sample, shared by
+/// [`fold`], [`folded`], [`tree`] and [`diff`]: a non-matching frame is
+/// skipped, and with `self_time` the walk stops after the innermost matching
+/// frame. The item is `(depth, stack)`, where `depth` counts every frame from
+/// the innermost one, matched or not, so a caller can index the full path.
+struct Kept<'a> {
+    profile: &'a Profile,
+    query: &'a Query,
+    thread: usize,
+    stack: Option<u32>,
+    depth: usize,
+    done: bool,
+}
+
+impl<'a> Kept<'a> {
+    fn new(profile: &'a Profile, query: &'a Query, sample: &Sample) -> Self {
+        Self {
+            profile,
+            query,
+            thread: sample.thread,
+            stack: sample.stack,
+            depth: 0,
+            done: false,
+        }
+    }
+}
+
+impl Iterator for Kept<'_> {
+    type Item = (usize, u32);
+
+    fn next(&mut self) -> Option<(usize, u32)> {
+        if self.done {
+            return None;
+        }
+        let mut stack = self.stack?;
+        loop {
+            let frame = self.profile.stack_frame(stack)?;
+            let depth = self.depth;
+            self.depth += 1;
+            self.stack = self.profile.stack_parent(stack);
+            if self.query.matches_frame(self.profile, self.thread, frame) {
+                if self.query.self_time {
+                    self.done = true;
+                }
+                return Some((depth, stack));
+            }
+            stack = self.stack?;
         }
     }
 }
@@ -177,6 +588,10 @@ pub fn rows(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
 /// passes through several frames is counted in several rows' totals. On the
 /// test profile the rows sum to 12 while [`Profile::total_weight`] is 6. That
 /// is what `attr --sum` wants; for the run's own weight ask the profile.
+///
+/// With a filter it is the sum of the rows the filter keeps, so a sample with
+/// no matching frame is in it nowhere and it can be less than the run's
+/// weight.
 pub fn total(profile: &Profile, query: &Query) -> Result<Row, Error> {
     // A limit trims the breakdown, not the total: every kept sample is summed.
     let rows = fold(profile, query)?;
@@ -196,23 +611,22 @@ pub fn total(profile: &Profile, query: &Query) -> Result<Row, Error> {
 
 /// Every group of `query`, ordered but not truncated.
 fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
-    if query.filter.is_some() {
-        return Err(Error::Unimplemented("the filter grammar"));
-    }
-
     let mut groups: HashMap<&str, Row> = HashMap::new();
     for sample in profile.samples() {
         // A sample with a null stack has no frame to attribute, so it adds to
         // no row: not to self, not to total, and not to any group's count.
-        let Some(mut stack) = sample.stack else {
+        if sample.stack.is_none() {
             continue;
-        };
+        }
         // A group counts a sample once, however many times its name appears in
         // the stack: a recursive function is one row, not one per call. The
         // stack is short, so a linear scan is cheaper than a set.
         let mut seen: Vec<&str> = Vec::new();
         let mut innermost = true;
-        while let Some(frame) = profile.stack_frame(stack) {
+        for (_depth, stack) in Kept::new(profile, query, sample) {
+            let Some(frame) = profile.stack_frame(stack) else {
+                continue;
+            };
             let name = group_name(profile, query.group_by, sample.thread, frame);
             let row = groups.entry(name).or_insert_with(|| Row {
                 name: name.to_owned(),
@@ -234,10 +648,6 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
                     break;
                 }
             }
-            let Some(parent) = profile.stack_parent(stack) else {
-                break;
-            };
-            stack = parent;
         }
     }
 
@@ -272,33 +682,321 @@ fn sort_rows(rows: &mut [Row], sort: SortKey) {
     });
 }
 
+/// One node while a tree is being built.
+#[derive(Debug)]
+struct BuildNode {
+    name: String,
+    /// The `(stack, thread)` pairs this node stands for. Thread is part of the
+    /// pair because `--group-by thread` names the same stack differently on
+    /// different threads.
+    pairs: Vec<(u32, usize)>,
+    /// Children by group name, indexes into the next level.
+    children: HashMap<String, usize>,
+    self_weight: Weight,
+    total_weight: Weight,
+}
+
+impl BuildNode {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            pairs: Vec::new(),
+            children: HashMap::new(),
+            self_weight: Weight::ZERO,
+            total_weight: Weight::ZERO,
+        }
+    }
+}
+
 /// The call tree `depth` levels below the frames `query`'s filter matches.
+///
+/// Without a filter the roots are the stack-table roots. Sibling nodes with
+/// the same [`GroupBy`] name merge, so the tree is a tree of names, not of
+/// stack nodes. `depth = 0` is the roots alone. Children are ordered by total
+/// weight, then name, so the hottest call comes first and the output is
+/// deterministic.
 pub fn tree(
-    _profile: &Profile,
-    _query: &Query,
-    _direction: Direction,
-    _depth: usize,
+    profile: &Profile,
+    query: &Query,
+    direction: Direction,
+    depth: usize,
 ) -> Result<Tree, Error> {
-    // TODO: walk `stackTable.prefixOffset` down from the matched stacks, or up
-    // by an inverted index of parents, and fold the weights on the way.
-    Err(Error::Unimplemented("expanding a call tree"))
+    // The inverse index, built once: for every stack node, the nodes it calls.
+    // The caller direction is the parent each node already stores.
+    let stack_count = profile.stack_count();
+    let mut callees: Vec<Vec<u32>> = vec![Vec::new(); stack_count];
+    for stack in 0..stack_count {
+        let stack = stack as u32;
+        if let Some(parent) = profile.stack_parent(stack) {
+            callees[parent as usize].push(stack);
+        }
+    }
+
+    let mut path: Vec<u32> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
+
+    // The roots: the frames the filter keeps, or the root of each sample's
+    // stack when there is no filter. A root is a `(stack, thread)` pair so a
+    // stack shared between threads is named in each.
+    let mut roots: Vec<BuildNode> = Vec::new();
+    let mut root_index: HashMap<&str, usize> = HashMap::new();
+    let mut root_by_pair: HashMap<(u32, usize), usize> = HashMap::new();
+    for sample in profile.samples() {
+        fill_path(profile, sample, &mut path);
+        if path.is_empty() {
+            continue;
+        }
+        kept.clear();
+        kept.extend(Kept::new(profile, query, sample).map(|(depth, _)| depth));
+        for &index in root_positions(query, &kept) {
+            let pair = (path[index], sample.thread);
+            if root_by_pair.contains_key(&pair) {
+                continue;
+            }
+            let Some(frame) = profile.stack_frame(pair.0) else {
+                continue;
+            };
+            let name = group_name(profile, query.group_by, sample.thread, frame);
+            let slot = match root_index.get(name) {
+                Some(&slot) => slot,
+                None => {
+                    roots.push(BuildNode::new(name));
+                    let slot = roots.len() - 1;
+                    root_index.insert(name, slot);
+                    slot
+                }
+            };
+            roots[slot].pairs.push(pair);
+            root_by_pair.insert(pair, slot);
+        }
+    }
+    if roots.is_empty() {
+        return Ok(Tree { roots: Vec::new() });
+    }
+    for node in &mut roots {
+        node.pairs.sort_unstable();
+        node.pairs.dedup();
+    }
+    let mut levels: Vec<Vec<BuildNode>> = vec![roots];
+
+    for _ in 0..depth {
+        let current = levels.last().expect("level 0 exists");
+        if current.is_empty() {
+            break;
+        }
+        let mut next: Vec<BuildNode> = Vec::new();
+        let mut child_maps: Vec<HashMap<String, usize>> = vec![HashMap::new(); current.len()];
+        for (index, node) in current.iter().enumerate() {
+            let children = &mut child_maps[index];
+            for &(stack, thread) in &node.pairs {
+                match direction {
+                    Direction::Callees => {
+                        for &callee in &callees[stack as usize] {
+                            add_child(&mut next, children, profile, query, thread, callee);
+                        }
+                    }
+                    Direction::Callers => {
+                        if let Some(parent) = profile.stack_parent(stack) {
+                            add_child(&mut next, children, profile, query, thread, parent);
+                        }
+                    }
+                }
+            }
+        }
+        let level = levels.len() - 1;
+        for (index, children) in child_maps.into_iter().enumerate() {
+            levels[level][index].children = children;
+        }
+        for node in &mut next {
+            node.pairs.sort_unstable();
+            node.pairs.dedup();
+        }
+        levels.push(next);
+    }
+
+    // Weights: every sample walks once from each root it has, adding itself
+    // to each node on the way. A sample counts once per node, however many
+    // roots reach that node.
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen_self: HashSet<(usize, usize)> = HashSet::new();
+    for sample in profile.samples() {
+        fill_path(profile, sample, &mut path);
+        if path.is_empty() {
+            continue;
+        }
+        kept.clear();
+        kept.extend(Kept::new(profile, query, sample).map(|(depth, _)| depth));
+        seen.clear();
+        seen_self.clear();
+        for &root in root_positions(query, &kept) {
+            let Some(&root_index) = root_by_pair.get(&(path[root], sample.thread)) else {
+                continue;
+            };
+            let steps = match direction {
+                Direction::Callees => root,
+                Direction::Callers => path.len() - 1 - root,
+            };
+            let steps = steps.min(depth);
+            let mut index = root_index;
+            for level in 0..=steps {
+                let key = (level, index);
+                if seen.insert(key) {
+                    levels[level][index].total_weight.add(sample.weight);
+                }
+                let innermost = match direction {
+                    Direction::Callees => level == root,
+                    Direction::Callers => root == 0 && level == 0,
+                };
+                if innermost && seen_self.insert(key) {
+                    levels[level][index].self_weight.add(sample.weight);
+                }
+                if level == steps {
+                    break;
+                }
+                let next_stack = match direction {
+                    Direction::Callees => path[root - level - 1],
+                    Direction::Callers => path[root + level + 1],
+                };
+                let Some(frame) = profile.stack_frame(next_stack) else {
+                    break;
+                };
+                let name = group_name(profile, query.group_by, sample.thread, frame);
+                match levels[level][index].children.get(name) {
+                    Some(&child) => index = child,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    Ok(finish_tree(levels))
+}
+
+/// Fill `path` with the sample's stack, innermost first.
+fn fill_path(profile: &Profile, sample: &Sample, path: &mut Vec<u32>) {
+    path.clear();
+    let mut stack = sample.stack;
+    while let Some(node) = stack {
+        path.push(node);
+        stack = profile.stack_parent(node);
+    }
+}
+
+/// The positions in `path` that start a tree: the kept frames, or just the
+/// outermost one when there is no filter, or just the innermost one with
+/// `self_time`.
+fn root_positions<'a>(query: &Query, kept: &'a [usize]) -> &'a [usize] {
+    if query.self_time {
+        kept.get(..1).unwrap_or(&[])
+    } else if query.filter.is_none() {
+        kept.get(kept.len().saturating_sub(1)..).unwrap_or(&[])
+    } else {
+        kept
+    }
+}
+
+/// Add `stack` to the child of `parent` named by `group_by`, creating the child
+/// node when it is the first.
+fn add_child(
+    next: &mut Vec<BuildNode>,
+    children: &mut HashMap<String, usize>,
+    profile: &Profile,
+    query: &Query,
+    thread: usize,
+    stack: u32,
+) {
+    let Some(frame) = profile.stack_frame(stack) else {
+        return;
+    };
+    let name = group_name(profile, query.group_by, thread, frame);
+    let slot = match children.get(name) {
+        Some(&slot) => slot,
+        None => {
+            next.push(BuildNode::new(name));
+            let slot = next.len() - 1;
+            children.insert(name.to_owned(), slot);
+            slot
+        }
+    };
+    next[slot].pairs.push((stack, thread));
+}
+
+/// Turn the levels into a [`Tree`], deepest first so a child is built before
+/// its parent, and order every sibling list.
+fn finish_tree(levels: Vec<Vec<BuildNode>>) -> Tree {
+    let mut next: Vec<Option<TreeNode>> = Vec::new();
+    for level in levels.iter().rev() {
+        let mut built: Vec<Option<TreeNode>> = Vec::with_capacity(level.len());
+        for node in level {
+            let mut children: Vec<TreeNode> = node
+                .children
+                .values()
+                .filter_map(|&child| next.get_mut(child).and_then(Option::take))
+                .collect();
+            children.sort_by(sort_tree_nodes);
+            built.push(Some(TreeNode {
+                name: node.name.clone(),
+                self_weight: node.self_weight,
+                total_weight: node.total_weight,
+                children,
+            }));
+        }
+        next = built;
+    }
+    let mut roots: Vec<TreeNode> = next.into_iter().flatten().collect();
+    roots.sort_by(sort_tree_nodes);
+    Tree { roots }
+}
+
+fn sort_tree_nodes(a: &TreeNode, b: &TreeNode) -> Ordering {
+    b.total_weight
+        .get()
+        .partial_cmp(&a.total_weight.get())
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 /// The profile as folded stacks, one `a;b;c weight` line per stack.
-pub fn folded(_profile: &Profile, _query: &Query) -> Result<String, Error> {
-    // TODO: the format inferno and speedscope read: semicolon-joined names,
-    // innermost last, then the weight.
-    Err(Error::Unimplemented("folding stacks to text"))
+///
+/// The path is root first and innermost last (the inferno and speedscope
+/// convention), keeps only the frames the filter matches, and is named by
+/// `group_by`. Lines with the same path merge, and the lines are sorted, so
+/// the output is deterministic. The weight is written at full precision.
+pub fn folded(profile: &Profile, query: &Query) -> Result<String, Error> {
+    let mut paths: HashMap<String, Weight> = HashMap::new();
+    for sample in profile.samples() {
+        let mut names: Vec<&str> = Kept::new(profile, query, sample)
+            .filter_map(|(_depth, stack)| profile.stack_frame(stack))
+            .map(|frame| group_name(profile, query.group_by, sample.thread, frame))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        names.reverse();
+        let path = names.join(";");
+        paths.entry(path).or_insert(Weight::ZERO).add(sample.weight);
+    }
+    let mut lines: Vec<(&String, &Weight)> = paths.iter().collect();
+    lines.sort_by(|a, b| a.0.cmp(b.0));
+    let mut text = String::new();
+    for (path, weight) in lines {
+        text.push_str(path);
+        text.push(' ');
+        text.push_str(&weight.to_string());
+        text.push('\n');
+    }
+    Ok(text)
 }
 
 /// What moved between `base` and `new`, matched on `query.group_by`.
 ///
 /// Every group of either profile comes back, including the ones that did not
 /// move, and `change` is the difference in share of each profile's own total
-/// (so differing durations compare fairly). Ordering and any display
-/// threshold belong to the caller: a regression gate must see the rows the
-/// display threw away.
-pub fn diff(base: &Profile, new: &Profile, _query: &Query) -> Result<Vec<DiffRow>, Error> {
+/// (so differing durations compare fairly). A group on one side only is zero
+/// on the other. Rows are sorted by `change` descending, then by name, so the
+/// output is deterministic. Ordering and any display threshold belong to the
+/// caller: a regression gate must see the rows the display threw away.
+pub fn diff(base: &Profile, new: &Profile, query: &Query) -> Result<Vec<DiffRow>, Error> {
     if base.unit() != new.unit() {
         return Err(Error::Usage(format!(
             "the profiles count different units ({} and {})",
@@ -306,8 +1004,48 @@ pub fn diff(base: &Profile, new: &Profile, _query: &Query) -> Result<Vec<DiffRow
             new.unit()
         )));
     }
-    // TODO: group both sides, match rows by name.
-    Err(Error::Unimplemented("comparing two profiles"))
+    let base_rows = fold(base, query)?;
+    let new_rows = fold(new, query)?;
+    let base_by_name: HashMap<&str, Weight> = base_rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.total_weight))
+        .collect();
+    let new_by_name: HashMap<&str, Weight> = new_rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.total_weight))
+        .collect();
+
+    let mut names: Vec<&str> = base_by_name
+        .keys()
+        .chain(new_by_name.keys())
+        .copied()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+
+    let base_total = base.total_weight();
+    let new_total = new.total_weight();
+    let mut rows: Vec<DiffRow> = names
+        .into_iter()
+        .map(|name| {
+            let base = base_by_name.get(name).copied().unwrap_or(Weight::ZERO);
+            let new = new_by_name.get(name).copied().unwrap_or(Weight::ZERO);
+            DiffRow {
+                name: name.to_owned(),
+                base,
+                new,
+                delta: Weight::new(new.get() - base.get()),
+                change: new.share_of(new_total) - base.share_of(base_total),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.change
+            .partial_cmp(&a.change)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -347,6 +1085,132 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn fields<'a>(
+        name: &'a str,
+        dso: &'a str,
+        thread: &'a str,
+        process: &'a str,
+        category: &'a str,
+    ) -> Fields<'a> {
+        Fields {
+            name,
+            dso,
+            thread,
+            process,
+            category,
+        }
+    }
+
+    fn matches(filter: &str, fields: Fields<'_>) -> bool {
+        Filter::parse(filter)
+            .unwrap_or_else(|error| panic!("{filter}: {error}"))
+            .matches(fields)
+    }
+
+    fn plain<'a>() -> Fields<'a> {
+        fields("main", "libc.so.6", "worker", "app", "GC")
+    }
+
+    #[test]
+    fn a_filter_has_not_then_and_then_or() {
+        let idle = fields("idle", "libc.so.6", "worker", "app", "Other");
+        // `and` binds tighter: this is `main or (idle and GC)`, which is false.
+        assert!(!matches(
+            "name == main or name == idle and category == GC",
+            idle
+        ));
+        // Parentheses override it.
+        assert!(matches(
+            "(name == main or name == idle) and category == Other",
+            idle
+        ));
+        // `not` binds tighter than `and`: without the parentheses the `not`
+        // applies to the first test only.
+        assert!(!matches("not name == idle and name == main", idle));
+        assert!(matches("not (name == idle and name == main)", idle));
+    }
+
+    #[test]
+    fn a_filter_reads_every_field() {
+        let fields = plain();
+        for (field, value) in [
+            ("name", "main"),
+            ("dso", "libc.so.6"),
+            ("thread", "worker"),
+            ("process", "app"),
+            ("category", "GC"),
+        ] {
+            assert!(
+                matches(&format!("{field} == {value}"), fields),
+                "{field} == {value}"
+            );
+            assert!(
+                !matches(&format!("{field} == other"), fields),
+                "{field} == other"
+            );
+        }
+    }
+
+    #[test]
+    fn contains_is_case_sensitive_text_not_a_regex() {
+        let malloc = fields("malloc_usable", "", "", "", "");
+        assert!(matches("name =~ alloc", malloc));
+        assert!(!matches("name =~ ALLOC", malloc));
+        assert!(matches("name !~ zzz", malloc));
+        assert!(!matches("name !~ alloc", malloc));
+        // A regex would match `mal.*`; contains does not.
+        assert!(!matches("name =~ /mal.*/", malloc));
+        assert!(matches("name =~ /mal/", malloc));
+        // Exact comparison is the whole value.
+        assert!(matches("name == malloc_usable", malloc));
+        assert!(!matches("name == malloc", malloc));
+        assert!(matches("name != malloc", malloc));
+    }
+
+    #[test]
+    fn a_quoted_value_keeps_its_spaces_and_escapes() {
+        let spaced = fields("hello world", "", "", "", "");
+        assert!(matches(r#"name == "hello world""#, spaced));
+        assert!(matches(r#"name =~ "lo wo""#, spaced));
+        assert!(!matches("name == hello", spaced));
+        let quoted = fields(r#"a"b\c"#, "", "", "", "");
+        assert!(matches(r#"name == "a\"b\\c""#, quoted));
+        let slashed = fields("a/b", "", "", "", "");
+        assert!(matches(r"name == /a\/b/", slashed));
+    }
+
+    #[test]
+    fn not_negates_whatever_follows() {
+        let main = plain();
+        assert!(!matches("not name == main", main));
+        assert!(matches("not not name == main", main));
+        assert!(matches("not (name == work or name == idle)", main));
+    }
+
+    #[test]
+    fn a_bad_filter_is_a_usage_error_that_quotes_it() {
+        for text in [
+            "name = main",
+            "name",
+            "(name == main",
+            "name == main)",
+            "",
+            "name =~ ",
+            "(((",
+        ] {
+            let error = Filter::parse(text).unwrap_err();
+            let Error::Usage(message) = &error else {
+                panic!("{text}: {error}");
+            };
+            assert!(message.contains(text), "{text}: {message}");
+            assert!(message.contains("filter `"), "{text}: {message}");
+        }
+        let Error::Usage(message) = Filter::parse("name = main").unwrap_err() else {
+            unreachable!()
+        };
+        assert!(message.contains("byte"), "{message}");
     }
 
     #[test]
@@ -468,6 +1332,47 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_skips_frames_and_keeps_self_at_the_innermost_match() {
+        // `GC` is only the middle frame. A sample whose innermost frame is
+        // `idle` still has `work` as its innermost *matching* frame, so its
+        // weight is `work`'s self, not `idle`'s.
+        let query = Query {
+            filter: Some(Filter::parse("category == GC").unwrap()),
+            ..Query::default()
+        };
+        assert_eq!(rows_by(query), [("work".to_owned(), 2.0, 2.0, 1)]);
+    }
+
+    #[test]
+    fn a_filter_matches_the_thread_of_the_sample() {
+        let query = Query {
+            filter: Some(Filter::parse("thread == worker").unwrap()),
+            ..Query::default()
+        };
+        assert_eq!(
+            rows_by(query),
+            [
+                ("main".to_owned(), 0.0, 5.0, 0),
+                ("idle".to_owned(), 3.0, 3.0, 1),
+                ("work".to_owned(), 2.0, 2.0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_that_matches_nothing_makes_no_rows_and_no_total() {
+        let query = Query {
+            filter: Some(Filter::parse("name == absent").unwrap()),
+            ..Query::default()
+        };
+        assert!(rows_by(query.clone()).is_empty());
+        let total = total(&profile(), &query).unwrap();
+        assert_eq!(total.self_weight, Weight::ZERO);
+        assert_eq!(total.total_weight, Weight::ZERO);
+        assert_eq!(total.samples, 0);
+    }
+
+    #[test]
     fn a_recursive_stack_counts_its_group_once() {
         let profile = read_profile(
             br#"{
@@ -567,6 +1472,34 @@ mod tests {
     }
 
     #[test]
+    fn a_null_stack_under_a_filter_is_counted_nowhere_either() {
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["main"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [null], "weight": [5]}}]
+            }"#,
+        )
+        .unwrap();
+        let query = Query {
+            filter: Some(Filter::parse("name == main").unwrap()),
+            ..Query::default()
+        };
+        assert!(rows(&profile, &query).unwrap().is_empty());
+        assert_eq!(folded(&profile, &query).unwrap(), "");
+        assert!(
+            tree(&profile, &query, Direction::Callees, 3)
+                .unwrap()
+                .roots
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn an_empty_profile_folds_to_nothing() {
         let profile = read_profile(
             br#"{
@@ -587,6 +1520,101 @@ mod tests {
         let total = total(&profile, &Query::default()).unwrap();
         assert_eq!(total.name, "total");
         assert_eq!(total.total_weight, Weight::ZERO);
+        assert_eq!(folded(&profile, &Query::default()).unwrap(), "");
+        assert!(
+            tree(&profile, &Query::default(), Direction::Callees, 3)
+                .unwrap()
+                .roots
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn folded_is_root_first_one_sorted_line_per_path() {
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 3, "prefixOffset": [0, 1, 1], "frame": [0, 1, 2]},
+                    "frameTable": {"length": 3, "func": [0, 1, 2]},
+                    "funcTable": {"length": 3, "name": [0, 1, 2]},
+                    "stringArray": ["root", "middle", "leaf"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [2, 1], "weight": [5, 2]}}]
+            }"#,
+        )
+        .unwrap();
+        let query = Query {
+            filter: Some(Filter::parse("name == root or name == leaf").unwrap()),
+            ..Query::default()
+        };
+        assert_eq!(folded(&profile, &query).unwrap(), "root 2\nroot;leaf 5\n");
+        let self_query = Query {
+            self_time: true,
+            ..query.clone()
+        };
+        assert_eq!(folded(&profile, &self_query).unwrap(), "leaf 5\nroot 2\n");
+        let none = Query {
+            filter: Some(Filter::parse("name == absent").unwrap()),
+            ..Query::default()
+        };
+        assert_eq!(folded(&profile, &none).unwrap(), "");
+    }
+
+    fn diff_profile(names: &[&str], weights: &[f64]) -> crate::profile::Profile {
+        let count = names.len();
+        let names: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+        let indexes: Vec<String> = (0..count).map(|index| index.to_string()).collect();
+        let indexes = indexes.join(",");
+        let zeros = vec!["0"; count].join(",");
+        let weights: Vec<String> = weights.iter().map(f64::to_string).collect();
+        read_profile(
+            format!(
+                r#"{{
+                    "shared": {{
+                        "stackTable": {{"length": {count}, "prefixOffset": [{zeros}], "frame": [{indexes}]}},
+                        "frameTable": {{"length": {count}, "func": [{indexes}]}},
+                        "funcTable": {{"length": {count}, "name": [{indexes}]}},
+                        "stringArray": [{}]
+                    }},
+                    "threads": [{{"name": "t", "samples": {{"stack": [{indexes}], "weight": [{}]}}}}]
+                }}"#,
+                names.join(","),
+                weights.join(","),
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn diff_matches_by_name_and_shares_each_side_by_its_own_total() {
+        let base = diff_profile(
+            &["grown", "shrunk", "only_base", "flat"],
+            &[2.0, 5.0, 1.0, 2.0],
+        );
+        let new = diff_profile(
+            &["grown", "shrunk", "only_new", "flat"],
+            &[8.0, 3.0, 5.0, 4.0],
+        );
+        let rows = diff(&base, &new, &Query::default()).unwrap();
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["only_new", "grown", "flat", "only_base", "shrunk"]);
+        let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(row("grown").base, Weight::new(2.0));
+        assert_eq!(row("grown").new, Weight::new(8.0));
+        assert_eq!(row("grown").delta, Weight::new(6.0));
+        assert!((row("grown").change - 0.2).abs() < 1e-12);
+        assert_eq!(row("shrunk").delta, Weight::new(-2.0));
+        assert!((row("shrunk").change + 0.35).abs() < 1e-12);
+        assert_eq!(row("only_new").base, Weight::ZERO);
+        assert_eq!(row("only_new").new, Weight::new(5.0));
+        assert!((row("only_new").change - 0.25).abs() < 1e-12);
+        assert_eq!(row("only_base").new, Weight::ZERO);
+        assert_eq!(row("only_base").delta, Weight::new(-1.0));
+        assert!((row("only_base").change + 0.1).abs() < 1e-12);
+        // The run got twice as long, but flat kept its share: exactly flat.
+        assert_eq!(row("flat").delta, Weight::new(2.0));
+        assert_eq!(row("flat").change, 0.0);
     }
 
     #[test]
@@ -609,19 +1637,119 @@ mod tests {
         ));
     }
 
+    fn tree_profile() -> crate::profile::Profile {
+        read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 4, "prefixOffset": [0, 1, 1, 3], "frame": [0, 1, 2, 3]},
+                    "frameTable": {"length": 4, "func": [0, 1, 2, 3]},
+                    "funcTable": {"length": 4, "name": [0, 1, 2, 3]},
+                    "stringArray": ["A", "B", "C", "D"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [2, 3, 1], "weight": [5, 2, 1]}}]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn node<'a>(nodes: &'a [TreeNode], name: &str) -> &'a TreeNode {
+        nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap_or_else(|| panic!("no node {name}"))
+    }
+
     #[test]
-    fn a_filter_is_refused_rather_than_ignored() {
+    fn a_callee_tree_expands_down_from_the_matched_frames() {
         let query = Query {
-            filter: Some(Filter::parse("name =~ /malloc/").unwrap()),
+            filter: Some(Filter::parse("name == A").unwrap()),
             ..Query::default()
         };
-        assert!(matches!(
-            rows(&profile(), &query),
-            Err(Error::Unimplemented("the filter grammar"))
-        ));
-        assert!(matches!(
-            total(&profile(), &query),
-            Err(Error::Unimplemented("the filter grammar"))
-        ));
+        let tree = tree(&tree_profile(), &query, Direction::Callees, 2).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        let root = &tree.roots[0];
+        assert_eq!(root.name, "A");
+        assert_eq!(root.self_weight, Weight::ZERO);
+        assert_eq!(root.total_weight, Weight::new(8.0));
+        let names: Vec<&str> = root
+            .children
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(names, ["B", "D"]);
+        let b = node(&root.children, "B");
+        assert_eq!(b.self_weight, Weight::new(1.0));
+        assert_eq!(b.total_weight, Weight::new(6.0));
+        let d = node(&root.children, "D");
+        assert_eq!(d.self_weight, Weight::new(2.0));
+        assert_eq!(d.total_weight, Weight::new(2.0));
+        let c = node(&b.children, "C");
+        assert_eq!(c.self_weight, Weight::new(5.0));
+        assert_eq!(c.total_weight, Weight::new(5.0));
+    }
+
+    #[test]
+    fn a_caller_tree_expands_up_and_self_needs_the_root() {
+        let query = Query {
+            filter: Some(Filter::parse("name == C").unwrap()),
+            ..Query::default()
+        };
+        let tree = tree(&tree_profile(), &query, Direction::Callers, 2).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        let root = &tree.roots[0];
+        assert_eq!(root.name, "C");
+        assert_eq!(root.self_weight, Weight::new(5.0));
+        assert_eq!(root.total_weight, Weight::new(5.0));
+        let b = node(&root.children, "B");
+        // The one sample whose innermost frame is B never passes through C,
+        // so it is not B's self here, even though it is B's self in the run.
+        assert_eq!(b.self_weight, Weight::ZERO);
+        assert_eq!(b.total_weight, Weight::new(5.0));
+        let a = node(&b.children, "A");
+        assert_eq!(a.self_weight, Weight::ZERO);
+        assert_eq!(a.total_weight, Weight::new(5.0));
+    }
+
+    #[test]
+    fn a_tree_with_no_filter_starts_at_the_stack_roots() {
+        let tree = tree(&tree_profile(), &Query::default(), Direction::Callees, 0).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        assert_eq!(tree.roots[0].name, "A");
+        assert_eq!(tree.roots[0].total_weight, Weight::new(8.0));
+        assert!(tree.roots[0].children.is_empty());
+    }
+
+    #[test]
+    fn a_recursive_caller_walk_stops_at_the_depth() {
+        // A <- B <- A: the frame repeats two levels up.
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 3, "prefixOffset": [0, 1, 1], "frame": [0, 1, 0]},
+                    "frameTable": {"length": 2, "func": [0, 1]},
+                    "funcTable": {"length": 2, "name": [0, 1]},
+                    "stringArray": ["A", "B"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [2], "weight": [5]}}]
+            }"#,
+        )
+        .unwrap();
+        let query = Query {
+            filter: Some(Filter::parse("name == A").unwrap()),
+            ..Query::default()
+        };
+        // A depth far past the chain must terminate at the root of the stack.
+        let tree = tree(&profile, &query, Direction::Callers, 100).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        let root = &tree.roots[0];
+        assert_eq!(root.name, "A");
+        // The sample passes through the root once, however many A nodes it
+        // meets on the way.
+        assert_eq!(root.total_weight, Weight::new(5.0));
+        let b = node(&root.children, "B");
+        let a = node(&b.children, "A");
+        assert_eq!(a.total_weight, Weight::new(5.0));
+        assert_eq!(a.self_weight, Weight::ZERO);
+        assert!(a.children.is_empty());
     }
 }
