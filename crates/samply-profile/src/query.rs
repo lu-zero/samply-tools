@@ -1574,6 +1574,48 @@ mod tests {
     }
 
     #[test]
+    fn every_view_names_a_frame_the_way_the_sidecar_does() {
+        // The profile only has a hex placeholder; a sidecar resolves it.
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["0x1234"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [0], "weight": [5]}}]
+            }"#,
+        )
+        .unwrap();
+        let query = Query::default();
+        let plain = no_symbols();
+
+        // Without the sidecar the placeholder is the name.
+        assert_eq!(rows(&profile, &plain, &query).unwrap()[0].name, "0x1234");
+        assert_eq!(folded(&profile, &plain, &query).unwrap(), "0x1234 5\n");
+        assert_eq!(
+            tree(&profile, &plain, &query, Direction::Callers, 1)
+                .unwrap()
+                .roots[0]
+                .name,
+            "0x1234"
+        );
+
+        // With it, every view agrees on the resolved name.
+        let symbols = Symbols::with_names(&[(0, "malloc")]);
+        assert_eq!(rows(&profile, &symbols, &query).unwrap()[0].name, "malloc");
+        assert_eq!(folded(&profile, &symbols, &query).unwrap(), "malloc 5\n");
+        assert_eq!(
+            tree(&profile, &symbols, &query, Direction::Callers, 1)
+                .unwrap()
+                .roots[0]
+                .name,
+            "malloc"
+        );
+    }
+
+    #[test]
     fn a_filter_that_matches_nothing_makes_no_rows_and_no_total() {
         let query = Query {
             filter: Some(Filter::parse("name == absent").unwrap()),

@@ -188,6 +188,13 @@ fn fold(global: &Global, args: Fold) -> Result<Outcome, Error> {
 fn open(global: &Global, path: &Path) -> Result<(Source, Symbols), Error> {
     let source = Source::open(path)?;
     let symbols = symbols::attach(&source, global.symbols)?;
+    // `auto` falls back on purpose, but a user with a truncated companion
+    // deserves to know why the names did not appear.
+    if let Some(warning) = symbols.warning()
+        && global.quiet == 0
+    {
+        eprintln!("samply-q: warning: {warning}");
+    }
     if global.verbose {
         let coverage = symbols.coverage();
         if coverage.total > 0 {

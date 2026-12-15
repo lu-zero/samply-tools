@@ -137,7 +137,11 @@ pub fn attach(source: &Source, mode: SymbolMode) -> Result<Symbols, Error> {
             };
             match sidecar_names(&bytes, profile) {
                 Ok(external) => Ok(finish(profile, external, None)),
-                Err(error) => Ok(finish(profile, HashMap::new(), Some(error.to_string()))),
+                Err(error) => Ok(finish(
+                    profile,
+                    HashMap::new(),
+                    Some(format!("{}: {error}", path.display())),
+                )),
             }
         }
         SymbolMode::Sidecar => {
@@ -191,14 +195,24 @@ fn finish(profile: &Profile, external: HashMap<u32, Box<str>>, warning: Option<S
 }
 
 /// Whether `name` says something about the frame rather than where it was.
+///
+/// An empty name says nothing, and a sidecar can hand one over: it must not
+/// count as resolved, nor blank a row.
 fn is_resolved(name: &str) -> bool {
-    name != "[unknown]" && !is_hex_address(name)
+    !name.trim().is_empty() && name != "[unknown]" && !is_hex_address(name)
 }
 
 /// Whether `name` is the `0x1a2b` placeholder for a raw address.
+///
+/// samply writes it lowercase with at least one digit; the uppercase prefix is
+/// accepted because nothing in the format forbids it, but a bare `0x` is a
+/// name, not an address.
 fn is_hex_address(name: &str) -> bool {
     name.strip_prefix("0x")
-        .is_some_and(|digits| digits.chars().all(|digit| digit.is_ascii_hexdigit()))
+        .or_else(|| name.strip_prefix("0X"))
+        .is_some_and(|digits| {
+            !digits.is_empty() && digits.chars().all(|digit| digit.is_ascii_hexdigit())
+        })
 }
 
 /// The `.syms.json` candidates for the profile at `path`, in the order to try.
@@ -296,6 +310,11 @@ impl Sidecar {
                         "data[{library_index}].debug_id is missing or not a debug id"
                     ))
                 })?;
+            // A nil id is what a JIT or vdso module has: it names nothing, and
+            // the profile side refuses to match it, so drop the entry.
+            if debug_id.is_nil() {
+                continue;
+            }
             let symbol_table = library
                 .get("symbol_table")
                 .and_then(Value::as_array)
@@ -365,13 +384,37 @@ impl Sidecar {
                 addresses.push((rva, symbol));
             }
             addresses.sort_unstable_by_key(|(rva, _)| *rva);
-            libraries.insert(
-                debug_id,
-                SidecarLibrary {
-                    symbols,
-                    known_addresses: addresses,
-                },
-            );
+            // An rva may only mean one thing: the exact lookup would pick
+            // arbitrarily between two entries, so a conflict is malformed and
+            // a repeat of the same answer is dropped.
+            let mut unique: Vec<(u32, u32)> = Vec::with_capacity(addresses.len());
+            for (rva, symbol) in addresses {
+                match unique.last() {
+                    Some(&(last_rva, last_symbol)) if last_rva == rva => {
+                        if last_symbol != symbol {
+                            return Err(format_error(&format!(
+                                "data[{library_index}].known_addresses maps rva {rva:#x} \
+                                 to two symbols"
+                            )));
+                        }
+                    }
+                    _ => unique.push((rva, symbol)),
+                }
+            }
+            if libraries
+                .insert(
+                    debug_id,
+                    SidecarLibrary {
+                        symbols,
+                        known_addresses: unique,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format_error(&format!(
+                    "data[{library_index}] repeats debug id {debug_id}"
+                )));
+            }
         }
         Ok(Self {
             string_table,
@@ -427,7 +470,9 @@ fn sidecar_names(bytes: &[u8], profile: &Profile) -> Result<HashMap<u32, Box<str
         let Some(address) = profile.frame_address(frame) else {
             continue;
         };
-        if let Some(name) = sidecar.name(library, address) {
+        if let Some(name) = sidecar.name(library, address)
+            && !name.trim().is_empty()
+        {
             external.insert(frame, Box::<str>::from(name));
         }
     }
@@ -587,13 +632,78 @@ mod tests {
     }
 
     #[test]
+    fn an_unsorted_known_addresses_resolves_every_rva() {
+        let profile = profile(
+            &libs(&debug_id().breakpad().to_string()),
+            false,
+            "2,2",
+            "4660,5000",
+            r#"["0x1234", "0x1388"]"#,
+        );
+        // Written in the wrong order on purpose: the reader sorts.
+        let external = names(
+            &sidecar(
+                "[[5000, 0], [4660, 0]]",
+                r#"[{"rva": 4660, "symbol": 1}]"#,
+                r#"["UNKNOWN", "main"]"#,
+            ),
+            &profile,
+        )
+        .unwrap();
+        assert_eq!(external.get(&0).map(|name| &**name), Some("main"));
+        assert_eq!(external.get(&1).map(|name| &**name), Some("main"));
+    }
+
+    #[test]
+    fn a_null_sidecar_names_nothing() {
+        let profile = profile("[]", false, "0", "0", r#"["main"]"#);
+        assert!(names("null", &profile).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_repeated_or_conflicting_entry_is_a_format_error() {
+        let profile = profile(
+            &libs(&debug_id().breakpad().to_string()),
+            false,
+            "2",
+            "4660",
+            r#"["0x1234"]"#,
+        );
+        // The same module listed twice.
+        let twice = format!(
+            r#"{{"string_table": ["UNKNOWN", "main"], "data": [
+                {{"debug_name": "libx.so", "debug_id": "{id}", "code_id": "",
+                  "symbol_table": [{{"rva": 4660, "symbol": 1}}],
+                  "known_addresses": [[4660, 0]]}},
+                {{"debug_name": "libx.so", "debug_id": "{id}", "code_id": "",
+                  "symbol_table": [], "known_addresses": []}}
+            ]}}"#,
+            id = debug_id()
+        );
+        for case in [
+            twice,
+            // One rva, two different symbols.
+            sidecar(
+                "[[4660, 0], [4660, 1]]",
+                r#"[{"rva": 4660, "symbol": 1}, {"rva": 4660, "symbol": 2}]"#,
+                r#"["UNKNOWN", "main", "other"]"#,
+            ),
+        ] {
+            let error = names(&case, &profile).unwrap_err();
+            assert!(matches!(error, Error::Format(_)), "{case}: {error}");
+        }
+    }
+
+    #[test]
     fn a_hex_placeholder_is_not_coverage() {
         assert!(!is_resolved("[unknown]"));
         assert!(!is_resolved("0x1a2b"));
-        assert!(!is_resolved("0x"));
+        assert!(!is_resolved("0X1A2B"));
         assert!(is_resolved("main"));
-        // Only the lowercase `0x` spelling is the placeholder samply writes.
-        assert!(is_resolved("0X1A2B"));
+        // A bare prefix has no digits, so it is a name; so is nothing at all.
+        assert!(is_resolved("0x"));
+        assert!(!is_resolved(""));
+        assert!(!is_resolved("   "));
 
         let profile = profile("[]", false, "0,0", "0,0", r#"["0x1a2b", "main"]"#);
         let symbols = finish(&profile, HashMap::new(), None);
@@ -711,15 +821,9 @@ mod tests {
             libs = libs(&breakpad)
         );
         let source = profile_file(&dir, &text);
-        std::fs::write(
-            dir.0.join("prof.syms.json"),
-            sidecar(
-                "[[4660, 0]]",
-                r#"[{"rva": 4660, "symbol": 1}]"#,
-                r#"["UNKNOWN", "main"]"#,
-            ),
-        )
-        .unwrap();
+        // Malformed on purpose: a symbolicated profile must not even open it,
+        // or a broken companion would warn about names nobody needs.
+        std::fs::write(dir.0.join("prof.syms.json"), b"not json").unwrap();
         let symbols = attach(&source, SymbolMode::Auto).unwrap();
         assert!(symbols.name(0).is_none());
         assert!(symbols.warning().is_none());

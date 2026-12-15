@@ -241,7 +241,10 @@ impl Profile {
     /// strings.
     pub(crate) fn lib_debug_id(&self, lib: u32) -> Option<DebugId> {
         let lib = self.libs.get(lib as usize)?;
-        DebugId::from_breakpad(lib.breakpad_id.as_deref()?).ok()
+        // A nil id names no module: every JIT and vdso would otherwise share it.
+        DebugId::from_breakpad(lib.breakpad_id.as_deref()?)
+            .ok()
+            .filter(|id| !id.is_nil())
     }
 
     /// How many entries `libs` holds.
@@ -425,6 +428,22 @@ impl From<std::io::Error> for Error {
 
 /// The name a row carries when the profile has nothing for it.
 const UNKNOWN: &str = "[unknown]";
+
+/// An address column entry as a 32-bit address.
+///
+/// A negative `i32` is the high half of the address space, so it is the bit
+/// pattern that is wanted, not the number; anything that fits no 32-bit
+/// address at all is a format error instead of a silent truncation.
+fn address_of(value: i64) -> Result<u32, Error> {
+    if let Ok(value) = i32::try_from(value) {
+        return Ok(value as u32);
+    }
+    u32::try_from(value).map_err(|_| {
+        Error::Format(format!(
+            "frameTable.address {value} is not a 32-bit address"
+        ))
+    })
+}
 
 /// The JSLB signature, without its version word.
 const JSLB_MAGIC: &[u8] = b"\xDC\xDFJSLB";
@@ -927,13 +946,15 @@ impl<'a> Reader<'a> {
             };
             // An address is not an index: it is kept as the bit pattern of the
             // column. A negative `i32` slab entry is the high half of the
-            // address space, not a missing value, so `as u32` is the
-            // reinterpretation and never a check for "absent".
+            // address space, not a missing value, so it is reinterpreted and
+            // never treated as "absent"; a value that fits neither a signed
+            // nor an unsigned 32-bit address is malformed rather than wrapped.
             let address = if has_address {
                 addresses
                     .as_ref()
                     .and_then(|column| column[index])
-                    .map(|value| value as u32)
+                    .map(address_of)
+                    .transpose()?
             } else {
                 None
             };
