@@ -25,9 +25,9 @@ The readers and the row folding work end to end; the rest is still holes.
 | `JSLB`, gzip and `JSON` readers | done, tested against each other |
 | row output (table, tsv, csv, json) | done |
 | `rows` / `total` folding, grouping, sorting | done |
+| filters, folded stacks, diffs, call trees | done (engine and `samply-q` writers) |
 | `perf.data` import | not written |
 | `.syms.json` and symbol-server resolution | not written (`auto` uses the names the profile carries) |
-| filters, call trees, folded stacks, diffs | not written |
 | the terminal interface | not written |
 
 Every hole returns `Error::Unimplemented` naming what is missing, so nothing
@@ -72,6 +72,34 @@ Shares are fractions in JSON and percentages in the table. A grouped
 `total` is inclusive: it counts a sample once per group it passes through, so
 with `--group-by dso` the column can sum past the run's total, exactly as
 `perf report` prints it.
+
+## Filters
+
+`--match` (and `--where` on `attr`) keeps only the frames that match:
+
+```
+FILTER := atom (("and" | "or") atom)* | "not" FILTER | "(" FILTER ")"
+atom   := field op value
+field  := name | dso | thread | process | category
+op     := == | != | =~ | !~
+value  := "quoted text" | /slash quoted/ | bare-word
+```
+
+`==` and `!=` compare the whole value; `=~` and `!~` are **case-sensitive
+substring** matches, not regular expressions. `not` binds tighter than `and`,
+which binds tighter than `or`.
+
+A filter selects frames, and one rule serves every query: non-matching frames
+are skipped, self time goes to the innermost matching frame, total time to each
+matching group once, a sample with no matching frame contributes nowhere, and
+`--self` stops at the innermost match. So `total()` under a filter is the sum
+of the kept rows, which can be less than the run's weight.
+
+```console
+$ samply-q top --match 'name =~ "malloc" or dso == "libc.so.6"' run.jslb.gz
+$ samply-q tree --match 'name == "main"' --direction callers run.jslb.gz
+$ samply-q fold --match 'thread == "worker"' run.jslb.gz > worker.folded
+```
 
 ## Decisions
 

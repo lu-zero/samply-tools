@@ -77,7 +77,7 @@ pub struct Top {
     /// How many rows.
     #[arg(short = 'n', long, value_name = "N", default = "20")]
     pub limit: usize,
-    /// Keep only frames matching this filter.
+    /// Keep only frames matching FILTER (`=~` is a substring, not a regex).
     #[arg(long = "match", value_name = "FILTER")]
     pub matcher: Option<String>,
     /// The profile.
@@ -96,7 +96,7 @@ pub struct Stat {
     /// Order the rows by this column.
     #[arg(short, long, value_name = "KEY", default = "total")]
     pub sort: SortKey,
-    /// Keep only frames matching this filter.
+    /// Keep only frames matching FILTER (`=~` is a substring, not a regex).
     #[arg(long = "match", value_name = "FILTER")]
     pub matcher: Option<String>,
     /// The profile.
@@ -125,7 +125,7 @@ pub struct Tree {
 
 #[derive(Args, Debug)]
 pub struct Attr {
-    /// Restrict the samples the query runs over.
+    /// Restrict the samples the query runs over (`=~` is a substring, not a regex).
     #[arg(long = "where", value_name = "FILTER")]
     pub predicate: Option<String>,
     /// Attribute self time rather than total time.
@@ -167,7 +167,7 @@ pub struct Diff {
     /// Order by the change in share, rather than the largest weight.
     #[arg(long)]
     pub by_delta: bool,
-    /// Keep only frames matching this filter.
+    /// Keep only frames matching FILTER (`=~` is a substring, not a regex).
     #[arg(long = "match", value_name = "FILTER")]
     pub matcher: Option<String>,
 }
