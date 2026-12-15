@@ -87,6 +87,22 @@ impl Symbols {
     }
 }
 
+#[cfg(test)]
+impl Symbols {
+    /// A source that names the given frames, for query tests that need a
+    /// resolved name without a sidecar file.
+    pub(crate) fn with_names(names: &[(u32, &str)]) -> Self {
+        let external = names
+            .iter()
+            .map(|&(frame, name)| (frame, Box::<str>::from(name)))
+            .collect();
+        Self {
+            external,
+            ..Self::default()
+        }
+    }
+}
+
 /// Resolve the frames of `source` the way `mode` says.
 ///
 /// A profile carries the names samply had at record time, and a

@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use winnow::combinator::{alt, cut_err, delimited, eof, opt, preceded, separated_foldl1};
+use winnow::combinator::{alt, delimited, eof, opt};
 use winnow::error::{ContextError, ErrMode, StrContext, StrContextValue};
 use winnow::token::{any, literal, take_while};
 use winnow::{ModalResult, Parser};
@@ -125,9 +125,19 @@ impl Filter {
     /// it failed, and what was expected there.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let mut input = text;
-        let parsed = (or_expr, winnow::ascii::multispace0, eof)
-            .map(|(expr, _, _)| expr)
-            .parse_next(&mut input);
+        let mut state = ParseState::default();
+        let parsed = or_expr(&mut input, &mut state).and_then(|expr| {
+            winnow::ascii::multispace0.parse_next(&mut input)?;
+            eof.parse_next(&mut input)?;
+            Ok(expr)
+        });
+        // The depth error is about the shape of the expression, not about the
+        // byte it stopped at, so it names the limit rather than a position.
+        if state.too_deep {
+            return Err(Error::Usage(
+                "filter nests too deeply (at most 64 levels)".to_owned(),
+            ));
+        }
         match parsed {
             Ok(expr) => Ok(Self {
                 text: text.to_owned(),
@@ -149,12 +159,16 @@ impl Filter {
 }
 
 /// One parsed filter expression.
+///
+/// `And` and `Or` are n-ary so that a flat chain is one level deep: matching
+/// and dropping it are loops, not a walk down a left-nested spine. `Not` is
+/// recursive, but the parser caps how deeply `not` and `(` may nest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Expr {
     Test { field: Field, op: Op, value: String },
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
 }
 
 impl Expr {
@@ -171,8 +185,8 @@ impl Expr {
                 }
             }
             Expr::Not(inner) => !inner.matches(fields),
-            Expr::And(left, right) => left.matches(fields) && right.matches(fields),
-            Expr::Or(left, right) => left.matches(fields) || right.matches(fields),
+            Expr::And(items) => items.iter().all(|item| item.matches(fields)),
+            Expr::Or(items) => items.iter().any(|item| item.matches(fields)),
         }
     }
 }
@@ -212,49 +226,127 @@ enum Op {
     NotContains,
 }
 
-fn or_expr(input: &mut &str) -> ModalResult<Expr> {
-    separated_foldl1(and_expr, keyword("or"), |left, _, right| {
-        Expr::Or(Box::new(left), Box::new(right))
+/// How deeply `not` and `(` may nest.
+///
+/// The grammar itself is unbounded, but the AST is walked recursively through
+/// `Not`, so a hostile or accidental chain must be refused rather than
+/// overflow the stack. 64 levels is far more than a real filter uses.
+const MAX_NESTING: usize = 64;
+
+/// The nesting depth of the parser, and whether it hit [`MAX_NESTING`].
+#[derive(Default)]
+struct ParseState {
+    depth: usize,
+    too_deep: bool,
+}
+
+impl ParseState {
+    /// Enter one `not` or `(`.
+    fn enter(&mut self) -> ModalResult<()> {
+        if self.depth >= MAX_NESTING {
+            self.too_deep = true;
+            return Err(ErrMode::Cut(ContextError::new()));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Leave one.
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+fn or_expr(input: &mut &str, state: &mut ParseState) -> ModalResult<Expr> {
+    let first = and_expr(input, state)?;
+    let mut items = vec![first];
+    loop {
+        let checkpoint = *input;
+        match keyword("or").parse_next(input) {
+            Ok(_) => items.push(and_expr(input, state)?),
+            Err(ErrMode::Backtrack(_)) => {
+                *input = checkpoint;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(if items.len() == 1 {
+        items.pop().expect("one item")
+    } else {
+        Expr::Or(items)
     })
-    .parse_next(input)
 }
 
-fn and_expr(input: &mut &str) -> ModalResult<Expr> {
-    separated_foldl1(not_expr, keyword("and"), |left, _, right| {
-        Expr::And(Box::new(left), Box::new(right))
+fn and_expr(input: &mut &str, state: &mut ParseState) -> ModalResult<Expr> {
+    let first = not_expr(input, state)?;
+    let mut items = vec![first];
+    loop {
+        let checkpoint = *input;
+        match keyword("and").parse_next(input) {
+            Ok(_) => items.push(not_expr(input, state)?),
+            Err(ErrMode::Backtrack(_)) => {
+                *input = checkpoint;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(if items.len() == 1 {
+        items.pop().expect("one item")
+    } else {
+        Expr::And(items)
     })
-    .parse_next(input)
 }
 
-fn not_expr(input: &mut &str) -> ModalResult<Expr> {
-    alt((
-        preceded(keyword("not"), not_expr).map(|inner| Expr::Not(Box::new(inner))),
-        atom,
-    ))
-    .parse_next(input)
+fn not_expr(input: &mut &str, state: &mut ParseState) -> ModalResult<Expr> {
+    let checkpoint = *input;
+    match keyword("not").parse_next(input) {
+        Ok(_) => {
+            state.enter()?;
+            let inner = not_expr(input, state);
+            state.leave();
+            Ok(Expr::Not(Box::new(inner?)))
+        }
+        Err(ErrMode::Backtrack(_)) => {
+            *input = checkpoint;
+            atom(input, state)
+        }
+        Err(error) => Err(error),
+    }
 }
 
-fn atom(input: &mut &str) -> ModalResult<Expr> {
-    alt((paren, field_expr))
-        .context(StrContext::Expected(StrContextValue::Description(
-            "a field, `not`, or `(`",
-        )))
+fn atom(input: &mut &str, state: &mut ParseState) -> ModalResult<Expr> {
+    let checkpoint = *input;
+    match paren(input, state) {
+        Ok(expr) => Ok(expr),
+        Err(ErrMode::Backtrack(_)) => {
+            *input = checkpoint;
+            field_expr
+                .context(StrContext::Expected(StrContextValue::Description(
+                    "a field, `not`, or `(`",
+                )))
+                .parse_next(input)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn paren(input: &mut &str, state: &mut ParseState) -> ModalResult<Expr> {
+    spaced('(').parse_next(input)?;
+    // Once the `(` is seen the expression is the only thing this can be, so a
+    // failure inside is reported there rather than backtracked into "not a
+    // field".
+    state.enter()?;
+    let expr = or_expr(input, state).map_err(ErrMode::cut);
+    let close = spaced(')')
+        .context(StrContext::Expected(StrContextValue::Description("`)`")))
         .parse_next(input)
-}
-
-fn paren(input: &mut &str) -> ModalResult<Expr> {
-    preceded(
-        spaced('('),
-        // Once the `(` is seen the expression is the only thing this can be,
-        // so a failure inside is reported there rather than backtracked into
-        // "not a field".
-        cut_err((
-            or_expr,
-            spaced(')').context(StrContext::Expected(StrContextValue::Description("`)`"))),
-        ))
-        .map(|(expr, _)| expr),
-    )
-    .parse_next(input)
+        .map_err(ErrMode::cut);
+    state.leave();
+    let expr = expr?;
+    close?;
+    Ok(expr)
 }
 
 fn field_expr(input: &mut &str) -> ModalResult<Expr> {
@@ -353,15 +445,16 @@ fn slash(input: &mut &str) -> ModalResult<String> {
 /// A bare value: everything up to whitespace, `(`, `)` or `"`.
 fn bare(input: &mut &str) -> ModalResult<String> {
     winnow::ascii::multispace0.parse_next(input)?;
+    // A leading `/` or `"` belongs to the other two forms. Check before
+    // consuming: an unterminated `/.../` must report the opening delimiter,
+    // not the end of the input the failed form ran to.
+    if input.starts_with('/') || input.starts_with('"') {
+        return Err(ErrMode::Backtrack(ContextError::new()));
+    }
     let word = take_while(1.., |c: char| {
         !c.is_whitespace() && !matches!(c, '(' | ')' | '"')
     })
     .parse_next(input)?;
-    // A leading `/` or `"` belongs to the other two forms; letting it fall
-    // through here would turn an unterminated `/.../` into a bare word.
-    if word.starts_with('/') || word.starts_with('"') {
-        return Err(ErrMode::Backtrack(ContextError::new()));
-    }
     winnow::ascii::multispace0.parse_next(input)?;
     Ok(word.to_owned())
 }
@@ -471,18 +564,32 @@ impl Default for Query {
 
 impl Query {
     /// Whether `frame`, seen on `thread`, is kept by the filter.
-    fn matches_frame(&self, profile: &Profile, thread: usize, frame: u32) -> bool {
+    fn matches_frame(
+        &self,
+        profile: &Profile,
+        symbols: &Symbols,
+        thread: usize,
+        frame: u32,
+    ) -> bool {
         let Some(filter) = &self.filter else {
             return true;
         };
         filter.matches(Fields {
-            name: profile.frame_name(frame),
+            name: frame_name(profile, symbols, frame),
             dso: profile.frame_dso(frame),
             thread: profile.thread_name(thread),
             process: profile.thread_process(thread),
             category: profile.frame_category(frame),
         })
     }
+}
+
+/// The name a frame is shown under: a symbol source's when it has one, the
+/// profile's own otherwise.
+fn frame_name<'a>(profile: &'a Profile, symbols: &'a Symbols, frame: u32) -> &'a str {
+    symbols
+        .name(frame)
+        .unwrap_or_else(|| profile.frame_name(frame))
 }
 
 /// The stack nodes of one sample that a query keeps, innermost first.
@@ -494,6 +601,7 @@ impl Query {
 /// the innermost one, matched or not, so a caller can index the full path.
 struct Kept<'a> {
     profile: &'a Profile,
+    symbols: &'a Symbols,
     query: &'a Query,
     thread: usize,
     stack: Option<u32>,
@@ -502,9 +610,10 @@ struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
-    fn new(profile: &'a Profile, query: &'a Query, sample: &Sample) -> Self {
+    fn new(profile: &'a Profile, symbols: &'a Symbols, query: &'a Query, sample: &Sample) -> Self {
         Self {
             profile,
+            symbols,
             query,
             thread: sample.thread,
             stack: sample.stack,
@@ -527,7 +636,10 @@ impl Iterator for Kept<'_> {
             let depth = self.depth;
             self.depth += 1;
             self.stack = self.profile.stack_parent(stack);
-            if self.query.matches_frame(self.profile, self.thread, frame) {
+            if self
+                .query
+                .matches_frame(self.profile, self.symbols, self.thread, frame)
+            {
                 if self.query.self_time {
                     self.done = true;
                 }
@@ -543,7 +655,12 @@ impl Iterator for Kept<'_> {
 pub struct TreeNode {
     /// The frame or group this node stands for.
     pub name: String,
-    /// The weight of the samples whose innermost frame is this node.
+    /// The weight of the samples whose innermost *kept* frame is this node.
+    ///
+    /// Kept means the filter kept it: the innermost frame on the walk when
+    /// there is no filter, and the innermost frame matching it otherwise, even
+    /// though the walk may keep expanding past that frame. With `self_time`
+    /// the walk stops at this node.
     pub self_weight: Weight,
     /// The weight of every sample passing through this node.
     pub total_weight: Weight,
@@ -613,18 +730,19 @@ pub fn total(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Row,
 /// Every group of `query`, ordered but not truncated.
 fn fold(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Vec<Row>, Error> {
     let mut groups: HashMap<&str, Row> = HashMap::new();
+    // A group counts a sample once, however many times its name appears in the
+    // stack: a recursive function is one row, not one per call. One set is
+    // reused across samples so the check stays O(1) without reallocating.
+    let mut seen: HashSet<&str> = HashSet::new();
     for sample in profile.samples() {
         // A sample with a null stack has no frame to attribute, so it adds to
         // no row: not to self, not to total, and not to any group's count.
         if sample.stack.is_none() {
             continue;
         }
-        // A group counts a sample once, however many times its name appears in
-        // the stack: a recursive function is one row, not one per call. The
-        // stack is short, so a linear scan is cheaper than a set.
-        let mut seen: Vec<&str> = Vec::new();
+        seen.clear();
         let mut innermost = true;
-        for (_depth, stack) in Kept::new(profile, query, sample) {
+        for (_depth, stack) in Kept::new(profile, symbols, query, sample) {
             let Some(frame) = profile.stack_frame(stack) else {
                 continue;
             };
@@ -635,8 +753,7 @@ fn fold(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Vec<Row>,
                 total_weight: Weight::ZERO,
                 samples: 0,
             });
-            if !seen.contains(&name) {
-                seen.push(name);
+            if seen.insert(name) {
                 row.total_weight.add(sample.weight);
             }
             if innermost {
@@ -666,9 +783,7 @@ fn group_name<'a>(
     frame: u32,
 ) -> &'a str {
     match group_by {
-        GroupBy::Symbol => symbols
-            .name(frame)
-            .unwrap_or_else(|| profile.frame_name(frame)),
+        GroupBy::Symbol => frame_name(profile, symbols, frame),
         GroupBy::Dso => profile.frame_dso(frame),
         GroupBy::Thread => profile.thread_name(thread),
         GroupBy::Process => profile.thread_process(thread),
@@ -757,8 +872,8 @@ pub fn tree(
             continue;
         }
         kept.clear();
-        kept.extend(Kept::new(profile, query, sample).map(|(depth, _)| depth));
-        for &index in root_positions(query, &kept) {
+        kept.extend(Kept::new(profile, symbols, query, sample).map(|(depth, _)| depth));
+        for &index in root_positions(query, direction, &kept) {
             let pair = (path[index], sample.thread);
             if root_by_pair.contains_key(&pair) {
                 continue;
@@ -789,7 +904,10 @@ pub fn tree(
     }
     let mut levels: Vec<Vec<BuildNode>> = vec![roots];
 
-    for _ in 0..depth {
+    // `self_time` keeps only the innermost matching frame, which is level 0,
+    // so there is nothing below it to expand.
+    let expand = if query.self_time { 0 } else { depth };
+    for _ in 0..expand {
         let current = levels.last().expect("level 0 exists");
         if current.is_empty() {
             break;
@@ -824,9 +942,9 @@ pub fn tree(
         levels.push(next);
     }
 
-    // Weights: every sample walks once from each root it has, adding itself
-    // to each node on the way. A sample counts once per node, however many
-    // roots reach that node.
+    // Weights: every sample walks once from the one root the direction keeps,
+    // adding itself to each node on the way, and its self to the node that
+    // stands for the innermost kept frame.
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     let mut seen_self: HashSet<(usize, usize)> = HashSet::new();
     for sample in profile.samples() {
@@ -835,29 +953,39 @@ pub fn tree(
             continue;
         }
         kept.clear();
-        kept.extend(Kept::new(profile, query, sample).map(|(depth, _)| depth));
+        kept.extend(Kept::new(profile, symbols, query, sample).map(|(depth, _)| depth));
         seen.clear();
         seen_self.clear();
-        for &root in root_positions(query, &kept) {
+        for &root in root_positions(query, direction, &kept) {
             let Some(&root_index) = root_by_pair.get(&(path[root], sample.thread)) else {
                 continue;
+            };
+            // The level of the innermost kept frame on this walk: `kept` is
+            // innermost first, and a callee walk counts levels down from the
+            // outermost one.
+            let innermost = match direction {
+                Direction::Callees => root - kept[0],
+                Direction::Callers => 0,
             };
             let steps = match direction {
                 Direction::Callees => root,
                 Direction::Callers => path.len() - 1 - root,
             };
             let steps = steps.min(depth);
+            // `self_time` counts the innermost kept frame and expands no
+            // further.
+            let steps = if query.self_time {
+                steps.min(innermost)
+            } else {
+                steps
+            };
             let mut index = root_index;
             for level in 0..=steps {
                 let key = (level, index);
                 if seen.insert(key) {
                     levels[level][index].total_weight.add(sample.weight);
                 }
-                let innermost = match direction {
-                    Direction::Callees => level == root,
-                    Direction::Callers => root == 0 && level == 0,
-                };
-                if innermost && seen_self.insert(key) {
+                if level == innermost && seen_self.insert(key) {
                     levels[level][index].self_weight.add(sample.weight);
                 }
                 if level == steps {
@@ -892,16 +1020,23 @@ fn fill_path(profile: &Profile, sample: &Sample, path: &mut Vec<u32>) {
     }
 }
 
-/// The positions in `path` that start a tree: the kept frames, or just the
-/// outermost one when there is no filter, or just the innermost one with
-/// `self_time`.
-fn root_positions<'a>(query: &Query, kept: &'a [usize]) -> &'a [usize] {
+/// The position in `path` that starts a tree, if any.
+///
+/// A Callee tree roots at the *outermost* kept frame and expands down from
+/// it; a Caller tree roots at the *innermost* kept frame and expands up. Every
+/// other kept frame lies on that one walk, so one root per sample loses
+/// nothing and a sample is walked once, not once per matched ancestor. With no
+/// filter every frame is kept, so Callees starts at the stack root and
+/// Callers at the innermost frame. With `self_time` only the innermost
+/// matching frame is kept and both directions start there.
+fn root_positions<'a>(query: &Query, direction: Direction, kept: &'a [usize]) -> &'a [usize] {
     if query.self_time {
         kept.get(..1).unwrap_or(&[])
-    } else if query.filter.is_none() {
-        kept.get(kept.len().saturating_sub(1)..).unwrap_or(&[])
     } else {
-        kept
+        match direction {
+            Direction::Callees => kept.get(kept.len().saturating_sub(1)..).unwrap_or(&[]),
+            Direction::Callers => kept.get(..1).unwrap_or(&[]),
+        }
     }
 }
 
@@ -974,9 +1109,11 @@ fn sort_tree_nodes(a: &TreeNode, b: &TreeNode) -> Ordering {
 /// `group_by`. Lines with the same path merge, and the lines are sorted, so
 /// the output is deterministic. The weight is written at full precision.
 pub fn folded(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<String, Error> {
-    let mut paths: HashMap<String, Weight> = HashMap::new();
+    // Keyed by the name sequence, not the joined line: a group name may itself
+    // contain `;`, and `a;b`,`c` must not merge with `a`,`b;c`.
+    let mut paths: HashMap<Vec<&str>, Weight> = HashMap::new();
     for sample in profile.samples() {
-        let mut names: Vec<&str> = Kept::new(profile, query, sample)
+        let mut names: Vec<&str> = Kept::new(profile, symbols, query, sample)
             .filter_map(|(_depth, stack)| profile.stack_frame(stack))
             .map(|frame| group_name(profile, symbols, query.group_by, sample.thread, frame))
             .collect();
@@ -984,14 +1121,16 @@ pub fn folded(profile: &Profile, symbols: &Symbols, query: &Query) -> Result<Str
             continue;
         }
         names.reverse();
-        let path = names.join(";");
-        paths.entry(path).or_insert(Weight::ZERO).add(sample.weight);
+        paths
+            .entry(names)
+            .or_insert(Weight::ZERO)
+            .add(sample.weight);
     }
-    let mut lines: Vec<(&String, &Weight)> = paths.iter().collect();
+    let mut lines: Vec<(&Vec<&str>, &Weight)> = paths.iter().collect();
     lines.sort_by(|a, b| a.0.cmp(b.0));
     let mut text = String::new();
     for (path, weight) in lines {
-        text.push_str(path);
+        text.push_str(&path.join(";"));
         text.push(' ');
         text.push_str(&weight.to_string());
         text.push('\n');
@@ -1235,6 +1374,33 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_that_nests_too_deeply_is_refused_not_a_stack_overflow() {
+        let too_deep = "filter nests too deeply (at most 64 levels)";
+        let nots = format!("{}name == main", "not ".repeat(10_000));
+        assert_eq!(Filter::parse(&nots).unwrap_err().to_string(), too_deep);
+        let parens = format!("{}name == main{}", "(".repeat(2_000), ")".repeat(2_000));
+        assert_eq!(Filter::parse(&parens).unwrap_err().to_string(), too_deep);
+    }
+
+    #[test]
+    fn a_flat_chain_is_one_level_and_still_matches() {
+        let text = std::iter::repeat_n("name == main", 10_000)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let filter = Filter::parse(&text).unwrap();
+        assert!(filter.matches(plain()));
+        assert!(!filter.matches(fields("other", "", "", "", "")));
+    }
+
+    #[test]
+    fn an_unterminated_slash_points_at_its_opening() {
+        let Error::Usage(message) = Filter::parse("name == /unterminated").unwrap_err() else {
+            panic!("not a usage error")
+        };
+        assert!(message.contains("byte 8"), "{message}");
+    }
+
+    #[test]
     fn a_stack_contributes_self_once_and_total_at_every_depth() {
         let rows = rows_by(Query::default());
         assert_eq!(
@@ -1379,6 +1545,32 @@ mod tests {
                 ("work".to_owned(), 2.0, 2.0, 1),
             ]
         );
+    }
+
+    #[test]
+    fn a_filter_names_a_frame_the_way_the_row_will() {
+        // The profile only has a hex placeholder; a sidecar resolves it.
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 1, "prefixOffset": [0], "frame": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "funcTable": {"length": 1, "name": [0]},
+                    "stringArray": ["0x1234"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [0], "weight": [5]}}]
+            }"#,
+        )
+        .unwrap();
+        let symbols = Symbols::with_names(&[(0, "malloc")]);
+        let query = Query {
+            filter: Some(Filter::parse("name =~ malloc").unwrap()),
+            ..Query::default()
+        };
+        let rows = rows(&profile, &symbols, &query).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "malloc");
+        assert_eq!(rows[0].self_weight, Weight::new(5.0));
     }
 
     #[test]
@@ -1605,6 +1797,27 @@ mod tests {
         assert_eq!(folded(&profile, &no_symbols(), &none).unwrap(), "");
     }
 
+    #[test]
+    fn folded_keys_by_names_so_a_semicolon_in_a_name_does_not_merge() {
+        // Two samples whose joined lines are both `a;b;c`: one is the path
+        // a;b -> c, the other a -> b;c. They are different stacks.
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 4, "prefixOffset": [0, 1, 0, 1], "frame": [0, 1, 2, 3]},
+                    "frameTable": {"length": 4, "func": [0, 1, 2, 3]},
+                    "funcTable": {"length": 4, "name": [0, 1, 2, 3]},
+                    "stringArray": ["a;b", "c", "a", "b;c"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [1, 3], "weight": [2, 3]}}]
+            }"#,
+        )
+        .unwrap();
+        let text = folded(&profile, &no_symbols(), &Query::default()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["a;b;c 3", "a;b;c 2"]);
+    }
+
     fn diff_profile(names: &[&str], weights: &[f64]) -> crate::profile::Profile {
         let count = names.len();
         let names: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
@@ -1710,6 +1923,13 @@ mod tests {
             .unwrap_or_else(|| panic!("no node {name}"))
     }
 
+    fn self_sum(nodes: &[TreeNode]) -> f64 {
+        nodes
+            .iter()
+            .map(|node| node.self_weight.get() + self_sum(&node.children))
+            .sum()
+    }
+
     #[test]
     fn a_callee_tree_expands_down_from_the_matched_frames() {
         let query = Query {
@@ -1727,7 +1947,9 @@ mod tests {
         assert_eq!(tree.roots.len(), 1);
         let root = &tree.roots[0];
         assert_eq!(root.name, "A");
-        assert_eq!(root.self_weight, Weight::ZERO);
+        // A is the innermost kept frame in every sample, so all self is A's,
+        // even though the walk keeps expanding below it.
+        assert_eq!(root.self_weight, Weight::new(8.0));
         assert_eq!(root.total_weight, Weight::new(8.0));
         let names: Vec<&str> = root
             .children
@@ -1736,14 +1958,82 @@ mod tests {
             .collect();
         assert_eq!(names, ["B", "D"]);
         let b = node(&root.children, "B");
-        assert_eq!(b.self_weight, Weight::new(1.0));
+        assert_eq!(b.self_weight, Weight::ZERO);
         assert_eq!(b.total_weight, Weight::new(6.0));
         let d = node(&root.children, "D");
-        assert_eq!(d.self_weight, Weight::new(2.0));
+        assert_eq!(d.self_weight, Weight::ZERO);
         assert_eq!(d.total_weight, Weight::new(2.0));
         let c = node(&b.children, "C");
-        assert_eq!(c.self_weight, Weight::new(5.0));
+        assert_eq!(c.self_weight, Weight::ZERO);
         assert_eq!(c.total_weight, Weight::new(5.0));
+    }
+
+    #[test]
+    fn a_broad_filter_walks_each_sample_once_and_keeps_its_self() {
+        let profile = profile();
+        let query = Query {
+            filter: Some(Filter::parse("name !~ zzz").unwrap()),
+            ..Query::default()
+        };
+        let callees = tree(&profile, &no_symbols(), &query, Direction::Callees, 10).unwrap();
+        // Everything hangs off the outermost frame, not one root per matched
+        // frame.
+        assert_eq!(callees.roots.len(), 1);
+        assert_eq!(callees.roots[0].name, "main");
+        assert_eq!(self_sum(&callees.roots), profile.total_weight().get());
+        let callers = tree(&profile, &no_symbols(), &query, Direction::Callers, 10).unwrap();
+        assert_eq!(self_sum(&callers.roots), profile.total_weight().get());
+    }
+
+    #[test]
+    fn a_caller_tree_puts_self_on_the_innermost_kept_frame() {
+        // B calls A, and only A matches.
+        let profile = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 2, "prefixOffset": [0, 1], "frame": [0, 1]},
+                    "frameTable": {"length": 2, "func": [0, 1]},
+                    "funcTable": {"length": 2, "name": [0, 1]},
+                    "stringArray": ["A", "B"]
+                },
+                "threads": [{"name": "t", "samples": {"stack": [1], "weight": [5]}}]
+            }"#,
+        )
+        .unwrap();
+        let query = Query {
+            filter: Some(Filter::parse("name == A").unwrap()),
+            ..Query::default()
+        };
+        let rows = rows(&profile, &no_symbols(), &query).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "A");
+        assert_eq!(rows[0].self_weight, Weight::new(5.0));
+        // The caller tree agrees: A is its root and owns the self.
+        let tree = tree(&profile, &no_symbols(), &query, Direction::Callers, 5).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        assert_eq!(tree.roots[0].name, "A");
+        assert_eq!(tree.roots[0].self_weight, Weight::new(5.0));
+    }
+
+    #[test]
+    fn self_time_in_a_tree_stops_at_the_innermost_kept_frame() {
+        let query = Query {
+            self_time: true,
+            filter: Some(Filter::parse("name == A").unwrap()),
+            ..Query::default()
+        };
+        let tree = tree(
+            &tree_profile(),
+            &no_symbols(),
+            &query,
+            Direction::Callees,
+            5,
+        )
+        .unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        assert_eq!(tree.roots[0].name, "A");
+        assert_eq!(tree.roots[0].self_weight, Weight::new(8.0));
+        assert!(tree.roots[0].children.is_empty());
     }
 
     #[test]
