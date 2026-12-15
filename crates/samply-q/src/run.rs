@@ -82,7 +82,7 @@ fn tree(global: &Global, args: Tree) -> Result<Outcome, Error> {
     let (source, _symbols) = open(global, &args.profile)?;
     let tree = query::tree(source.profile(), &query, args.direction, args.depth)?;
     let mut out = Out::new(global)?;
-    out.tree(&tree)?;
+    out.tree(&tree, source.profile())?;
     out.finish()?;
     Ok(Outcome::Ok)
 }

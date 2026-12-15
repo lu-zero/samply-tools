@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
-use samply_profile::{DiffRow, Error, Profile, Row, Tree, Unit, Weight};
+use samply_profile::{DiffRow, Error, Profile, Row, Tree, TreeNode, Unit, Weight};
 
 use crate::cli::{Global, OutputFormat};
 
@@ -46,11 +46,20 @@ impl Out {
         self.write(text.as_bytes())
     }
 
-    /// A call tree.
-    pub fn tree(&mut self, _tree: &Tree) -> Result<(), Error> {
-        // TODO: indent by depth, keep the numeric columns aligned with the
-        // rows of a `stat`, and let a caller's weight order the children.
-        Err(Error::Unimplemented("writing a call tree"))
+    /// A call tree on `profile`.
+    ///
+    /// The table indents each level under its caller and keeps the numeric
+    /// columns where `stat` puts them; the machine formats carry the depth as
+    /// a column instead, so a script can rebuild the tree.
+    pub fn tree(&mut self, tree: &Tree, profile: &Profile) -> Result<(), Error> {
+        let unit = profile.unit();
+        let text = match self.format {
+            OutputFormat::Table => tree_table(&tree.roots, self.header, unit),
+            OutputFormat::Tsv => tree_delimited(&tree.roots, '\t', self.header, unit),
+            OutputFormat::Csv => tree_delimited(&tree.roots, ',', self.header, unit),
+            OutputFormat::Json => tree_json(&tree.roots, unit)?,
+        };
+        self.write(text.as_bytes())
     }
 
     /// The rows of a comparison.
@@ -58,15 +67,23 @@ impl Out {
     /// Both profiles are passed because the two sides have their own totals:
     /// a baseline share divided by the new profile's total would be wrong
     /// whenever the two recordings lasted differently.
-    pub fn diff(
-        &mut self,
-        _rows: &[DiffRow],
-        _base: &Profile,
-        _new: &Profile,
-    ) -> Result<(), Error> {
-        // TODO: the same columns plus a signed delta and its share, ordered by
-        // whichever the caller asked for.
-        Err(Error::Unimplemented("writing a diff"))
+    pub fn diff(&mut self, rows: &[DiffRow], base: &Profile, new: &Profile) -> Result<(), Error> {
+        if base.unit() != new.unit() {
+            return Err(Error::Usage(format!(
+                "the profiles count different units ({} and {})",
+                base.unit(),
+                new.unit()
+            )));
+        }
+        let text = match self.format {
+            OutputFormat::Table => diff_table(rows, self.header, new.unit()),
+            OutputFormat::Tsv => diff_delimited(rows, '\t', self.header, new.unit()),
+            OutputFormat::Csv => diff_delimited(rows, ',', self.header, new.unit()),
+            OutputFormat::Json => {
+                diff_json(rows, new.unit(), base.total_weight(), new.total_weight())?
+            }
+        };
+        self.write(text.as_bytes())
     }
 
     /// Text as it came, for a format someone else defined.
@@ -130,6 +147,212 @@ fn delimited_text(rows: &[Row], delimiter: char, header: bool, unit: Unit) -> St
 /// A weight as a machine reads it: as short as it round-trips.
 fn number(value: f64) -> String {
     value.to_string()
+}
+
+/// One line of a flattened tree: the node and how deep it sits.
+struct TreeLine<'a> {
+    depth: usize,
+    node: &'a TreeNode,
+}
+
+/// The tree depth first, parents before children, in the order given.
+fn tree_lines(roots: &[TreeNode]) -> Vec<TreeLine<'_>> {
+    let mut lines = Vec::new();
+    let mut stack: Vec<(usize, &TreeNode)> = roots.iter().rev().map(|node| (0, node)).collect();
+    while let Some((depth, node)) = stack.pop() {
+        lines.push(TreeLine { depth, node });
+        for child in node.children.iter().rev() {
+            stack.push((depth + 1, child));
+        }
+    }
+    lines
+}
+
+/// Aligned columns, the name last and indented under its caller.
+fn tree_table(roots: &[TreeNode], header: bool, unit: Unit) -> String {
+    let lines = tree_lines(roots);
+
+    let mut cells: Vec<[String; 3]> = Vec::with_capacity(lines.len() + 1);
+    cells.push([
+        format!("total ({unit})"),
+        format!("self ({unit})"),
+        "name".to_owned(),
+    ]);
+    for line in &lines {
+        cells.push([
+            format!("{:.1}", line.node.total_weight.get()),
+            format!("{:.1}", line.node.self_weight.get()),
+            format!("{}{}", "  ".repeat(line.depth), line.node.name),
+        ]);
+    }
+
+    let widths: Vec<usize> = (0..2)
+        .map(|column| {
+            cells
+                .iter()
+                .map(|line| line[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+
+    let mut text = String::new();
+    for (index, line) in cells.iter().enumerate() {
+        if index == 0 && !header {
+            continue;
+        }
+        for (column, cell) in line.iter().enumerate() {
+            if column < 2 {
+                write!(text, "{cell:>width$}  ", width = widths[column])
+                    .expect("writing to a String cannot fail");
+            } else {
+                text.push_str(cell);
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// One line per node with the depth as its own column, so a script can
+/// rebuild the tree: `name`, `depth`, then the weights.
+fn tree_delimited(roots: &[TreeNode], delimiter: char, header: bool, unit: Unit) -> String {
+    let mut text = String::new();
+    if header {
+        push_field(&mut text, "name", delimiter);
+        push_field(&mut text, "depth", delimiter);
+        push_field(&mut text, &format!("self_{unit}"), delimiter);
+        text.push_str(&format!("total_{unit}\n"));
+    }
+    for line in tree_lines(roots) {
+        push_field(&mut text, &line.node.name, delimiter);
+        push_field(&mut text, &line.depth.to_string(), delimiter);
+        push_field(&mut text, &number(line.node.self_weight.get()), delimiter);
+        text.push_str(&number(line.node.total_weight.get()));
+        text.push('\n');
+    }
+    text
+}
+
+/// The envelope of a run, then the roots with their children nested.
+fn tree_json(roots: &[TreeNode], unit: Unit) -> Result<String, Error> {
+    fn to_value(node: &TreeNode) -> serde_json::Value {
+        serde_json::json!({
+            "name": node.name,
+            "self": node.self_weight.get(),
+            "total": node.total_weight.get(),
+            "children": node.children.iter().map(to_value).collect::<Vec<_>>(),
+        })
+    }
+    let document = serde_json::json!({
+        "unit": unit.as_str(),
+        "roots": roots.iter().map(to_value).collect::<Vec<_>>(),
+    });
+    let mut text = serde_json::to_string_pretty(&document)
+        .map_err(|error| Error::Format(error.to_string()))?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// Aligned columns for a comparison: both sides, the signed delta, the change
+/// in share as percent, then the name.
+fn diff_table(rows: &[DiffRow], header: bool, unit: Unit) -> String {
+    let mut cells: Vec<[String; 5]> = Vec::with_capacity(rows.len() + 1);
+    cells.push([
+        format!("base ({unit})"),
+        format!("new ({unit})"),
+        format!("delta ({unit})"),
+        "change".to_owned(),
+        "name".to_owned(),
+    ]);
+    for row in rows {
+        cells.push([
+            format!("{:.1}", row.base.get()),
+            format!("{:.1}", row.new.get()),
+            format!("{:+.1}", row.delta.get()),
+            format!("{:+.1}%", row.change * 100.0),
+            row.name.clone(),
+        ]);
+    }
+
+    let widths: Vec<usize> = (0..4)
+        .map(|column| {
+            cells
+                .iter()
+                .map(|line| line[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+
+    let mut text = String::new();
+    for (index, line) in cells.iter().enumerate() {
+        if index == 0 && !header {
+            continue;
+        }
+        for (column, cell) in line.iter().enumerate() {
+            if column < 4 {
+                write!(text, "{cell:>width$}  ", width = widths[column])
+                    .expect("writing to a String cannot fail");
+            } else {
+                text.push_str(cell);
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// The comparison for a pipeline: `change` is a fraction, not percent.
+fn diff_delimited(rows: &[DiffRow], delimiter: char, header: bool, unit: Unit) -> String {
+    let mut text = String::new();
+    if header {
+        push_field(&mut text, "name", delimiter);
+        push_field(&mut text, &format!("base_{unit}"), delimiter);
+        push_field(&mut text, &format!("new_{unit}"), delimiter);
+        push_field(&mut text, &format!("delta_{unit}"), delimiter);
+        text.push_str("change\n");
+    }
+    for row in rows {
+        push_field(&mut text, &row.name, delimiter);
+        push_field(&mut text, &number(row.base.get()), delimiter);
+        push_field(&mut text, &number(row.new.get()), delimiter);
+        push_field(&mut text, &number(row.delta.get()), delimiter);
+        text.push_str(&number(row.change));
+        text.push('\n');
+    }
+    text
+}
+
+/// Both totals, so a share can be recomputed, and each row's change.
+fn diff_json(
+    rows: &[DiffRow],
+    unit: Unit,
+    base_total: Weight,
+    new_total: Weight,
+) -> Result<String, Error> {
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "name": row.name,
+                "base": row.base.get(),
+                "new": row.new.get(),
+                "delta": row.delta.get(),
+                "change": row.change,
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "unit": unit.as_str(),
+        "base_total": base_total.get(),
+        "new_total": new_total.get(),
+        "rows": rows,
+    });
+    let mut text = serde_json::to_string_pretty(&document)
+        .map_err(|error| Error::Format(error.to_string()))?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// One field, quoted when the format needs it.
@@ -329,6 +552,124 @@ mod tests {
         assert_eq!(first["self"], 30.0);
         let share = first["self_share"].as_f64().unwrap();
         assert!((share - 0.3).abs() < 1e-9, "{share}");
+    }
+
+    fn node(name: &str, self_weight: f64, total_weight: f64, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            name: name.to_owned(),
+            self_weight: Weight::new(self_weight),
+            total_weight: Weight::new(total_weight),
+            children,
+        }
+    }
+
+    fn tree() -> Tree {
+        Tree {
+            roots: vec![node(
+                "main",
+                0.0,
+                10.0,
+                vec![
+                    node("work", 2.0, 6.0, vec![node("memcpy", 4.0, 4.0, vec![])]),
+                    node("idle", 4.0, 4.0, vec![]),
+                ],
+            )],
+        }
+    }
+
+    fn diff_rows() -> Vec<DiffRow> {
+        vec![
+            DiffRow {
+                name: "malloc".to_owned(),
+                base: Weight::new(10.0),
+                new: Weight::new(30.0),
+                delta: Weight::new(20.0),
+                change: 0.2,
+            },
+            DiffRow {
+                name: "memcpy".to_owned(),
+                base: Weight::new(5.0),
+                new: Weight::new(0.0),
+                delta: Weight::new(-5.0),
+                change: -0.05,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_tree_indents_children_under_their_caller() {
+        let text = tree_table(&tree().roots, true, Unit::Milliseconds);
+        assert_eq!(
+            text,
+            concat!(
+                "total (ms)  self (ms)  name\n",
+                "      10.0        0.0  main\n",
+                "       6.0        2.0    work\n",
+                "       4.0        4.0      memcpy\n",
+                "       4.0        4.0    idle\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_tree_pipeline_carries_the_depth_as_a_column() {
+        let text = tree_delimited(&tree().roots, '\t', true, Unit::Milliseconds);
+        assert_eq!(
+            text,
+            "name\tdepth\tself_ms\ttotal_ms\n\
+             main\t0\t0\t10\n\
+             work\t1\t2\t6\n\
+             memcpy\t2\t4\t4\n\
+             idle\t1\t4\t4\n"
+        );
+    }
+
+    #[test]
+    fn tree_json_nests_children() {
+        let text = tree_json(&tree().roots, Unit::Milliseconds).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["unit"], "ms");
+        assert_eq!(parsed["roots"][0]["name"], "main");
+        assert_eq!(parsed["roots"][0]["children"][0]["name"], "work");
+        assert_eq!(
+            parsed["roots"][0]["children"][0]["children"][0]["name"],
+            "memcpy"
+        );
+    }
+
+    #[test]
+    fn a_diff_shows_both_sides_and_the_signed_change() {
+        let text = diff_table(&diff_rows(), true, Unit::Milliseconds);
+        assert_eq!(
+            text,
+            concat!(
+                "base (ms)  new (ms)  delta (ms)  change  name\n",
+                "     10.0      30.0       +20.0  +20.0%  malloc\n",
+                "      5.0       0.0        -5.0   -5.0%  memcpy\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_diff_pipeline_keeps_change_a_fraction() {
+        let text = diff_delimited(&diff_rows(), ',', false, Unit::Milliseconds);
+        assert_eq!(text, "malloc,10,30,20,0.2\nmemcpy,5,0,-5,-0.05\n");
+    }
+
+    #[test]
+    fn diff_json_carries_both_totals() {
+        let text = diff_json(
+            &diff_rows(),
+            Unit::Milliseconds,
+            Weight::new(100.0),
+            Weight::new(120.0),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["base_total"], 100.0);
+        assert_eq!(parsed["new_total"], 120.0);
+        assert_eq!(parsed["rows"][0]["delta"], 20.0);
+        assert_eq!(parsed["rows"][1]["change"], -0.05);
     }
 
     #[test]
