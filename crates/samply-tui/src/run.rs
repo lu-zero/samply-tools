@@ -1,0 +1,183 @@
+//! Opening, recording, and what the terminal does with a profile.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use samply_profile::profile::{Error, Source};
+use samply_profile::symbols;
+
+use crate::cli::{Attach, Cli, Global, Load, Mode, Record};
+
+/// Run `cli`.
+pub fn run(cli: Cli) -> Result<(), Error> {
+    let Cli { global, command } = cli;
+    match command {
+        Mode::Load(args) => load(&global, args),
+        Mode::Record(args) => record(&global, args),
+        Mode::Attach(args) => attach(&global, args),
+    }
+}
+
+fn load(global: &Global, args: Load) -> Result<(), Error> {
+    if global.quiet == 0 {
+        eprintln!("Reading {}", args.profile.display());
+    }
+    let source = Source::open(args.profile)?;
+    app(global, &source)
+}
+
+/// The terminal itself.
+fn app(global: &Global, source: &Source) -> Result<(), Error> {
+    let _symbols = symbols::attach(source.profile(), global.symbols)?;
+    // TODO: ratatui, with the keys `perf report` already taught everyone:
+    // Enter zooms into a frame, Esc pops, `/` filters, `s` changes the sort,
+    // `d`/`c`/`t` zoom by dso, comm and tid, Tab changes pane, `a` annotates.
+    // The status line shows samples, interval, total weight and the symbol
+    // coverage `_symbols` reports.
+    Err(Error::Unimplemented("the terminal interface"))
+}
+
+/// Record a command, then open what it wrote.
+fn record(global: &Global, args: Record) -> Result<(), Error> {
+    only_user_code(args.user_only)?;
+    let profile = global
+        .output
+        .clone()
+        .unwrap_or_else(|| cache_profile("record"));
+
+    let mut samply = Command::new("samply");
+    samply
+        .arg("record")
+        .arg("--save-only")
+        .arg("--output")
+        .arg(&profile)
+        .arg("--rate")
+        .arg(global.rate.to_string());
+
+    if let Some(seconds) = args.seconds {
+        samply.arg("--duration").arg(seconds_arg(seconds));
+    }
+    if args.presymbolicate {
+        samply.arg("--presymbolicate");
+    }
+    if let Some(directory) = &args.directory {
+        samply.current_dir(directory);
+    }
+    samply.arg("--").args(&args.command);
+
+    run_samply(&mut samply)?;
+    load(global, Load { profile })
+}
+
+/// Record a running process, then open what it wrote.
+///
+/// samply serves a finished file only, so this is one recording window, not a
+/// live view: the profile appears when the window closes.
+fn attach(global: &Global, args: Attach) -> Result<(), Error> {
+    only_user_code(args.user_only)?;
+    let profile = global
+        .output
+        .clone()
+        .unwrap_or_else(|| cache_profile(&args.pid.to_string()));
+
+    let mut samply = Command::new("samply");
+    samply
+        .arg("record")
+        .arg("--save-only")
+        .arg("--output")
+        .arg(&profile)
+        .arg("--rate")
+        .arg(global.rate.to_string())
+        .arg("--pid")
+        .arg(args.pid.to_string())
+        .arg("--duration")
+        .arg(seconds_arg(args.seconds));
+
+    run_samply(&mut samply)?;
+    load(global, Load { profile })
+}
+
+/// `--user-only` is not samply's: it samples the kernel unconditionally, which
+/// needs `perf_event_paranoid <= 1`. Say so instead of failing at the syscall.
+fn only_user_code(user_only: bool) -> Result<(), Error> {
+    if user_only {
+        return Err(Error::Unimplemented(
+            "`--user-only`: samply has no such flag; set `kernel.perf_event_paranoid` to 1",
+        ));
+    }
+    Ok(())
+}
+
+/// The profile a recording writes when no `--output` says otherwise.
+fn cache_profile(tag: &str) -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("samply-tui").join(format!("{tag}.jslb.gz"))
+}
+
+/// `--duration` counts seconds, and takes them as a number.
+fn seconds_arg(seconds: samply_profile::HumanDuration) -> String {
+    format!("{:.3}", seconds.as_secs_f64())
+}
+
+/// Run the `samply` we built and wait for it.
+fn run_samply(_samply: &mut Command) -> Result<(), Error> {
+    // TODO: create the profile's directory, spawn with inherited stdio, wait,
+    // and report a non-zero exit as an error.
+    Err(Error::Unimplemented("running `samply record`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winnow_args::Args;
+
+    #[test]
+    fn a_profile_lands_under_the_cache_directory() {
+        let path = cache_profile("1234");
+        assert!(
+            path.ends_with("samply-tui/1234.jslb.gz"),
+            "{}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn only_the_user_flag_is_refused_by_name() {
+        assert!(only_user_code(false).is_ok());
+        let error = only_user_code(true).unwrap_err();
+        assert!(error.to_string().contains("user-only"), "{error}");
+    }
+
+    #[test]
+    fn a_duration_is_written_as_seconds() {
+        let cli = Cli::parse_from(["attach", "1", "-s", "1.5m"]).unwrap();
+        let Mode::Attach(attach) = cli.command else {
+            panic!("not attach")
+        };
+        assert_eq!(seconds_arg(attach.seconds), "90.000");
+    }
+
+    #[test]
+    fn a_recorded_profile_is_named_when_it_is_built() {
+        // The command samply is asked to run, checked before it runs.
+        let cli = Cli::parse_from([
+            "record",
+            "-o",
+            "out.jslb.gz",
+            "--rate",
+            "100",
+            "--",
+            "./app",
+            "--bench",
+        ])
+        .unwrap();
+        let Mode::Record(record) = cli.command else {
+            panic!("not record")
+        };
+        assert_eq!(record.command.len(), 2);
+        assert_eq!(record.directory, None);
+    }
+}

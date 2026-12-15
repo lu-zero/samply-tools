@@ -1,0 +1,10 @@
+[package]
+name = "samply-profile"
+description = "Reading, symbol resolution and aggregation for samply profiles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+winnow-args.workspace = true

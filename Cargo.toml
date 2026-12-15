@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/samply-profile", "crates/samply-q", "crates/samply-tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+samply-profile = { path = "crates/samply-profile" }
+winnow-args = "0.6.8"
+serde_json = "1"
+
+# winnow-args is developed next door; uncomment to build against a local
+# checkout while patching it.
+# [patch.crates-io]
+# winnow-args = { path = "../winnow-args/winnow-args" }

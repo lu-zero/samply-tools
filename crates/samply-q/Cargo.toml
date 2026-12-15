@@ -1,0 +1,12 @@
+[package]
+name = "samply-q"
+description = "Query a samply profile from the shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samply-profile.workspace = true
+winnow-args.workspace = true
+serde_json.workspace = true
