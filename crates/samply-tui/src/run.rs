@@ -1,6 +1,6 @@
 //! Opening, recording, and what the terminal does with a profile.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use samply_profile::profile::{Error, Source};
@@ -19,6 +19,11 @@ pub fn run(cli: Cli) -> Result<(), Error> {
 }
 
 fn load(global: &Global, args: Load) -> Result<(), Error> {
+    if global.output.is_some() {
+        return Err(Error::Usage(
+            "load opens an existing profile; `--output` belongs to record and attach".to_owned(),
+        ));
+    }
     if global.quiet == 0 {
         eprintln!("Reading {}", args.profile.display());
     }
@@ -28,7 +33,7 @@ fn load(global: &Global, args: Load) -> Result<(), Error> {
 
 /// The terminal itself.
 fn app(global: &Global, source: &Source) -> Result<(), Error> {
-    let _symbols = symbols::attach(source.profile(), global.symbols)?;
+    let _symbols = symbols::attach(source, global.symbols)?;
     // TODO: ratatui, with the keys `perf report` already taught everyone:
     // Enter zooms into a frame, Esc pops, `/` filters, `s` changes the sort,
     // `d`/`c`/`t` zoom by dso, comm and tid, Tab changes pane, `a` annotates.
@@ -45,6 +50,7 @@ fn record(global: &Global, args: Record) -> Result<(), Error> {
         .clone()
         .unwrap_or_else(|| cache_profile("record"));
 
+    prepare(&profile)?;
     let mut samply = Command::new("samply");
     samply
         .arg("record")
@@ -78,8 +84,9 @@ fn attach(global: &Global, args: Attach) -> Result<(), Error> {
     let profile = global
         .output
         .clone()
-        .unwrap_or_else(|| cache_profile(&args.pid.to_string()));
+        .unwrap_or_else(|| cache_profile(&format!("attach-{}", args.pid)));
 
+    prepare(&profile)?;
     let mut samply = Command::new("samply");
     samply
         .arg("record")
@@ -101,20 +108,50 @@ fn attach(global: &Global, args: Attach) -> Result<(), Error> {
 /// needs `perf_event_paranoid <= 1`. Say so instead of failing at the syscall.
 fn only_user_code(user_only: bool) -> Result<(), Error> {
     if user_only {
-        return Err(Error::Unimplemented(
-            "`--user-only`: samply has no such flag; set `kernel.perf_event_paranoid` to 1",
+        return Err(Error::Usage(
+            "`--user-only`: samply has no such flag; set `kernel.perf_event_paranoid` to 1"
+                .to_owned(),
         ));
     }
     Ok(())
 }
 
 /// The profile a recording writes when no `--output` says otherwise.
+///
+/// The name is unique per run: two recordings, or two open terminals, must not
+/// overwrite each other's profile.
 fn cache_profile(tag: &str) -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("samply-tui").join(format!("{tag}.jslb.gz"))
+    base.join("samply-tui")
+        .join(format!("{}.jslb.gz", unique_tag(tag)))
+}
+
+/// `tag`, the process, the clock and a serial: a name no other run takes.
+fn unique_tag(tag: &str) -> String {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("{tag}-{}-{nanos}-{serial}", std::process::id())
+}
+
+/// Make the directory the profile will be written into.
+fn prepare(profile: &Path) -> Result<(), Error> {
+    let Some(directory) = profile.parent() else {
+        return Ok(());
+    };
+    if directory.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(directory).map_err(|source| Error::Io {
+        path: directory.to_path_buf(),
+        source,
+    })
 }
 
 /// `--duration` counts seconds, and takes them as a number.
@@ -136,12 +173,17 @@ mod tests {
 
     #[test]
     fn a_profile_lands_under_the_cache_directory() {
-        let path = cache_profile("1234");
+        let one = cache_profile("1234");
+        let other = cache_profile("1234");
         assert!(
-            path.ends_with("samply-tui/1234.jslb.gz"),
+            one.parent().unwrap().ends_with("samply-tui"),
             "{}",
-            path.display()
+            one.display()
         );
+        let name = one.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("1234-"), "{name}");
+        assert!(name.ends_with(".jslb.gz"), "{name}");
+        assert_ne!(one, other, "two recordings keep separate files");
     }
 
     #[test]

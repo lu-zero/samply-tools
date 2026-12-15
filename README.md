@@ -17,32 +17,61 @@ layout exists to prevent.
 
 ## Status
 
-The command lines are complete and tested; the engine is a set of holes.
+The readers and the row folding work end to end; the rest is still holes.
 
 | | |
 |---|---|
-| `samply-q` / `samply-tui` argument parsing | done, with tests |
-| `samply-q` row output (table, tsv, csv, json) | done |
-| readers (`JSLB`, `JSON`, `perf.data`) | not written |
-| symbol resolution, aggregation, trees, diff | not written |
+| argument parsing (both binaries) | done, with tests |
+| `JSLB`, gzip and `JSON` readers | done, tested against each other |
+| row output (table, tsv, csv, json) | done |
+| `rows` / `total` folding, grouping, sorting | done |
+| `perf.data` import | not written |
+| `.syms.json` and symbol-server resolution | not written (`auto` uses the names the profile carries) |
+| filters, call trees, folded stacks, diffs | not written |
 | the terminal interface | not written |
 
-Every hole returns `Error::Unimplemented`, so nothing produces a wrong number
-while it is missing: `samply-q top p.jslb.gz` says what is not implemented yet
-and exits non-zero.
+Every hole returns `Error::Unimplemented` naming what is missing, so nothing
+produces a wrong number while it is absent: `samply-q tree p.jslb.gz` says what
+is not implemented yet and exits `2`.
 
 ## Use
 
 ```console
 $ samply record --save-only -o run.jslb.gz -- ./app --bench
-$ samply-q top --self -n 20 run.jslb.gz
+$ samply-q top --sort self -n 20 run.jslb.gz
 $ samply-q stat --group-by dso run.jslb.gz
 $ samply-q tree --match 'name =~ /malloc/' --direction callees --depth 5 run.jslb.gz
-$ samply-q diff base.jslb.gz new.jslb.gz --by symbol --threshold 2% --fail-on-regression
+$ samply-q diff base.jslb.gz new.jslb.gz --by symbol --threshold 2% \
+      --fail-on-regression --regression-threshold 1%
 $ samply-q fold run.jslb.gz > out.folded && inferno-flamegraph out.folded > flame.svg
 $ samply-tui load run.jslb.gz
 $ samply-tui record -- ./app --bench
 ```
+
+`samply-q` exit codes: `0` ran, `1` `--fail-on-regression` found a row that
+grew past `--regression-threshold`, `2` a bad command line, an unreadable
+profile, or an unimplemented piece. The regression gate judges every matched
+row; `--threshold` only trims what the report shows.
+
+Machine formats carry the unit once, in the header (`self_ms`, `total_ms`) or
+in the envelope:
+
+```console
+$ samply-q stat -f json run.jslb.gz
+{
+  "unit": "ms",
+  "total": 300000.0,
+  "rows": [
+    { "name": "malloc", "self": 1234.0, "total": 5678.0,
+      "self_share": 0.0041, "total_share": 0.0189, "samples": 1234 }
+  ]
+}
+```
+
+Shares are fractions in JSON and percentages in the table. A grouped
+`total` is inclusive: it counts a sample once per group it passes through, so
+with `--group-by dso` the column can sum past the run's total, exactly as
+`perf report` prints it.
 
 ## Decisions
 
@@ -52,14 +81,24 @@ $ samply-tui record -- ./app --bench
   string at argument-parse time and is parsed by its own grammar later.
 - **Input** is whatever samply produces: `.jslb`, `.jslb.gz`, `.json`,
   `.json.gz`, plus imported `perf.data`. The extension is a hint; the magic
-  decides, because samply 0.13.1 writes JSON even to a `.jslb.gz` name.
+  decides, because samply 0.13.1 writes JSON even to a `.jslb.gz` name. A
+  `perf.data` is recognised and refused rather than misread.
+- **Weights** are scaled where samply expects it: a live recording writes
+  `weightType: "samples"` and an interval in milliseconds, so one sample is
+  `interval` ms and the unit is time. Only a profile whose threads all agree on
+  a samples-like weight type is scaled; a mix keeps the recorded counts.
+- **`--self`** counts each sample only at its innermost frame, so a row's total
+  equals its self. `--sort self` merely orders ordinary inclusive totals by
+  their self column; they are different questions.
 - **JSLB load is ~3× faster than JSON** on a 300k-sample profile (29 ms vs
   81 ms) at ~14% more bytes, which gzip mostly takes back.
 - **Symbols** are never linked in: they come from a profile's
   `.syms.json` companion or from a running `samply load` server through
-  `POST /{token}/symbolicate/v5`. `wholesym` stays out of this tree.
-- **No live view**: samply serves a finished file. `attach` re-records windows
-  and opens the last one.
+  `POST /{token}/symbolicate/v5`. `wholesym` stays out of this tree. Until
+  those exist, `auto` keeps the names the profile already carries and reports
+  the coverage in `--verbose`.
+- **No live view**: samply serves a finished file. `attach` records one
+  window and opens the file it wrote; it is not a live stream.
 - **`perf_event_paranoid`** must be ≤ 1 because samply samples the kernel
   unconditionally; `--user-only` is here for the flag upstream does not have
   yet. The number is reported, not worked around.

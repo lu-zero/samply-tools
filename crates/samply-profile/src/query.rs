@@ -48,6 +48,7 @@ pub enum SortKey {
     /// Total time, the subtree weight.
     Total,
     /// Self time, the innermost frame's weight.
+    #[arg(alias = "self")]
     SelfTime,
     /// The number of samples.
     Samples,
@@ -95,7 +96,13 @@ impl Filter {
 /// What a query aggregates over.
 #[derive(Debug, Clone)]
 pub struct Query {
-    /// Fold self time rather than total time.
+    /// Count each sample only at its innermost frame.
+    ///
+    /// This changes what is counted, not just the order: every row's
+    /// `total_weight` becomes its `self_weight`, which is what `--self`
+    /// promises and what `perf report`'s self columns show. [`SortKey::SelfTime`]
+    /// on its own only ranks the ordinary inclusive totals by their self
+    /// column, so the two are not the same request.
     pub self_time: bool,
     /// What rows are grouped by.
     pub group_by: GroupBy,
@@ -208,6 +215,11 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
                 row.self_weight.add(sample.weight);
                 row.samples += 1;
                 innermost = false;
+                // `--self`: the sample is counted here and nowhere above, so
+                // every row's total is its self.
+                if query.self_time {
+                    break;
+                }
             }
             let Some(parent) = profile.stack_parent(stack) else {
                 break;
@@ -217,14 +229,7 @@ fn fold(profile: &Profile, query: &Query) -> Result<Vec<Row>, Error> {
     }
 
     let mut rows: Vec<Row> = groups.into_values().collect();
-    // `self_time` is the shorthand for "rank by self": it replaces the default
-    // total order, but an explicit non-default `--sort` still wins.
-    let sort = if query.self_time && query.sort == SortKey::Total {
-        SortKey::SelfTime
-    } else {
-        query.sort
-    };
-    sort_rows(&mut rows, sort);
+    sort_rows(&mut rows, query.sort);
     Ok(rows)
 }
 
@@ -274,21 +279,21 @@ pub fn folded(_profile: &Profile, _query: &Query) -> Result<String, Error> {
 }
 
 /// What moved between `base` and `new`, matched on `query.group_by`.
-pub fn diff(
-    base: &Profile,
-    new: &Profile,
-    _query: &Query,
-    _threshold: f64,
-) -> Result<Vec<DiffRow>, Error> {
+///
+/// Every group of either profile comes back, including the ones that did not
+/// move, and `change` is the difference in share of each profile's own total
+/// (so differing durations compare fairly). Ordering and any display
+/// threshold belong to the caller: a regression gate must see the rows the
+/// display threw away.
+pub fn diff(base: &Profile, new: &Profile, _query: &Query) -> Result<Vec<DiffRow>, Error> {
     if base.unit() != new.unit() {
-        return Err(Error::Format(format!(
-            "the profiles count different units ({:?} and {:?})",
+        return Err(Error::Usage(format!(
+            "the profiles count different units ({} and {})",
             base.unit(),
             new.unit()
         )));
     }
-    // TODO: group both sides, match rows by name, keep what changed by more
-    // than `threshold` of the total.
+    // TODO: group both sides, match rows by name.
     Err(Error::Unimplemented("comparing two profiles"))
 }
 
@@ -432,13 +437,21 @@ mod tests {
     }
 
     #[test]
-    fn self_time_replaces_the_default_total_order() {
+    fn self_time_counts_only_the_innermost_frame() {
         let query = Query {
             self_time: true,
             ..Query::default()
         };
         let rows = rows_by(query);
-        assert_eq!(rows[0].0, "idle");
+        // Every row's total collapses onto its self, and an ancestor with no
+        // sample of its own disappears entirely.
+        assert_eq!(
+            rows,
+            [
+                ("idle".to_owned(), 4.0, 4.0, 2),
+                ("work".to_owned(), 2.0, 2.0, 1),
+            ]
+        );
     }
 
     #[test]
@@ -507,6 +520,26 @@ mod tests {
         let total = total(&profile, &Query::default()).unwrap();
         assert_eq!(total.name, "total");
         assert_eq!(total.total_weight, Weight::ZERO);
+    }
+
+    #[test]
+    fn a_diff_between_units_is_refused_as_a_usage_error() {
+        let empty = read_profile(
+            br#"{
+                "shared": {
+                    "stackTable": {"length": 0, "prefixOffset": [], "frame": []},
+                    "frameTable": {"length": 0, "func": []},
+                    "funcTable": {"length": 0, "name": []},
+                    "stringArray": []
+                },
+                "threads": []
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            diff(&profile(), &empty, &Query::default()),
+            Err(Error::Usage(_))
+        ));
     }
 
     #[test]

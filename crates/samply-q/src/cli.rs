@@ -13,7 +13,7 @@ use winnow_args::{Args, Subcommand, ValueEnum};
     version,
     about = "Query a samply profile: self and total time, trees, diffs, folded stacks.",
     example(
-        "samply-q top --self -n 20 run.jslb.gz",
+        "samply-q top --sort self -n 20 run.jslb.gz",
         header = "The hottest functions"
     ),
     example(
@@ -71,12 +71,9 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct Top {
-    /// Rank by self time instead of total time.
-    #[arg(long = "self")]
-    pub self_time: bool,
-    /// Rank by the number of samples.
-    #[arg(long)]
-    pub samples: bool,
+    /// Order the rows by this column.
+    #[arg(short, long, value_name = "KEY", default = "total")]
+    pub sort: SortKey,
     /// How many rows.
     #[arg(short = 'n', long, value_name = "N", default = "20")]
     pub limit: usize,
@@ -159,6 +156,11 @@ pub struct Diff {
     /// Report rows that moved by more than this share of the total.
     #[arg(short, long, value_name = "PCT", default = "0%")]
     pub threshold: Percent,
+    /// Fail when a row grew by more than this share of the total.
+    ///
+    /// Judged on every row, not on the ones `--threshold` shows.
+    #[arg(long, value_name = "PCT", default = "0%")]
+    pub regression_threshold: Percent,
     /// Exit non-zero when a row grew by more than the threshold.
     #[arg(long)]
     pub fail_on_regression: bool,
@@ -208,12 +210,12 @@ mod tests {
 
     #[test]
     fn a_query_names_its_profile_last() {
-        let cli = parse(&["top", "--self", "-n", "5", "run.jslb.gz"]);
+        let cli = parse(&["top", "--sort", "self", "-n", "5", "run.jslb.gz"]);
         assert_eq!(cli.global.format, OutputFormat::Table);
         let Command::Top(top) = cli.command else {
             panic!("not top")
         };
-        assert!(top.self_time);
+        assert_eq!(top.sort, SortKey::SelfTime);
         assert_eq!(top.limit, 5);
         assert_eq!(top.profile, std::path::Path::new("run.jslb.gz"));
     }

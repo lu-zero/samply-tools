@@ -1,4 +1,9 @@
 //! `samply-q`: ask a samply profile what it holds.
+//!
+//! Exit codes mean something, so a CI script can tell the cases apart:
+//! `0` the query ran, `1` `--fail-on-regression` found a regression, `2`
+//! something went wrong (a bad command line, an unreadable profile, a hole
+//! in the engine).
 
 mod cli;
 mod out;
@@ -27,10 +32,10 @@ fn main() -> ExitCode {
 
     match run::run(Cli::parse()) {
         Ok(Outcome::Ok) => ExitCode::SUCCESS,
-        Ok(Outcome::Regressed) => ExitCode::FAILURE,
+        Ok(Outcome::Regressed) => ExitCode::from(1),
         Err(error) => {
             eprintln!("samply-q: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }

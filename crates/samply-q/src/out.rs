@@ -39,8 +39,8 @@ impl Out {
         let (unit, total) = (profile.unit(), profile.total_weight());
         let text = match self.format {
             OutputFormat::Table => table_text(rows, self.header, unit, total),
-            OutputFormat::Tsv => delimited_text(rows, '\t', self.header),
-            OutputFormat::Csv => delimited_text(rows, ',', self.header),
+            OutputFormat::Tsv => delimited_text(rows, '\t', self.header, unit),
+            OutputFormat::Csv => delimited_text(rows, ',', self.header, unit),
             OutputFormat::Json => json_text(rows, unit, total)?,
         };
         self.write(text.as_bytes())
@@ -54,7 +54,16 @@ impl Out {
     }
 
     /// The rows of a comparison.
-    pub fn diff(&mut self, _rows: &[DiffRow], _profile: &Profile) -> Result<(), Error> {
+    ///
+    /// Both profiles are passed because the two sides have their own totals:
+    /// a baseline share divided by the new profile's total would be wrong
+    /// whenever the two recordings lasted differently.
+    pub fn diff(
+        &mut self,
+        _rows: &[DiffRow],
+        _base: &Profile,
+        _new: &Profile,
+    ) -> Result<(), Error> {
         // TODO: the same columns plus a signed delta and its share, ordered by
         // whichever the caller asked for.
         Err(Error::Unimplemented("writing a diff"))
@@ -65,6 +74,15 @@ impl Out {
         self.write(text.as_bytes())
     }
 
+    /// Flush, and report a failed flush.
+    ///
+    /// [`Drop`] cannot: a full disk or a closed pipe would leave a truncated
+    /// listing behind an exit code of zero.
+    pub fn finish(mut self) -> Result<(), Error> {
+        self.sink.flush()?;
+        Ok(())
+    }
+
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.sink.write_all(bytes)?;
         Ok(())
@@ -73,45 +91,45 @@ impl Out {
 
 impl Drop for Out {
     fn drop(&mut self) {
-        // Standard output is not guaranteed to flush when the process exits.
+        // Best effort: `finish` is what reports a failure. Standard output is
+        // not guaranteed to flush when the process exits.
         let _ = self.sink.flush();
     }
 }
 
 fn open(path: &PathBuf) -> Result<File, Error> {
-    File::create(path).map_err(|error| {
-        Error::Io(io::Error::new(
-            error.kind(),
-            format!("{}: {error}", path.display()),
-        ))
+    File::create(path).map_err(|source| Error::Io {
+        path: path.clone(),
+        source,
     })
 }
 
 /// `name`, then the numbers: what `cut`, `awk` and `sort` expect.
-fn delimited_text(rows: &[Row], delimiter: char, header: bool) -> String {
+///
+/// The unit is in the header rather than repeated per row, and the numbers
+/// are written as short as they round-trip, because a pipeline may sort or
+/// sum them: `{:.1}` would turn 0.04 ms into 0.0.
+fn delimited_text(rows: &[Row], delimiter: char, header: bool, unit: Unit) -> String {
     let mut text = String::new();
     if header {
         push_field(&mut text, "name", delimiter);
-        push_field(&mut text, "self", delimiter);
-        push_field(&mut text, "total", delimiter);
+        push_field(&mut text, &format!("self_{unit}"), delimiter);
+        push_field(&mut text, &format!("total_{unit}"), delimiter);
         text.push_str("samples\n");
     }
     for row in rows {
         push_field(&mut text, &row.name, delimiter);
-        push_field(
-            &mut text,
-            &format!("{:.1}", row.self_weight.get()),
-            delimiter,
-        );
-        push_field(
-            &mut text,
-            &format!("{:.1}", row.total_weight.get()),
-            delimiter,
-        );
+        push_field(&mut text, &number(row.self_weight.get()), delimiter);
+        push_field(&mut text, &number(row.total_weight.get()), delimiter);
         text.push_str(&row.samples.to_string());
         text.push('\n');
     }
     text
+}
+
+/// A weight as a machine reads it: as short as it round-trips.
+fn number(value: f64) -> String {
+    value.to_string()
 }
 
 /// One field, quoted when the format needs it.
@@ -189,7 +207,11 @@ fn table_text(rows: &[Row], header: bool, unit: Unit, total: Weight) -> String {
     text
 }
 
-/// One JSON array of objects, the units named once per row.
+/// One JSON object: the shape of the whole run, then its rows.
+///
+/// The envelope carries what a script needs to interpret the rows without
+/// knowing the command: the unit, and the total the shares divide by. Shares
+/// are fractions (0..1); the table is what renders percent.
 fn json_text(rows: &[Row], unit: Unit, total: Weight) -> Result<String, Error> {
     let rows: Vec<serde_json::Value> = rows
         .iter()
@@ -201,12 +223,16 @@ fn json_text(rows: &[Row], unit: Unit, total: Weight) -> Result<String, Error> {
                 "self_share": row.self_share(total),
                 "total_share": row.total_share(total),
                 "samples": row.samples,
-                "unit": unit.as_str(),
             })
         })
         .collect();
-    let mut text =
-        serde_json::to_string_pretty(&rows).map_err(|error| Error::Format(error.to_string()))?;
+    let document = serde_json::json!({
+        "unit": unit.as_str(),
+        "total": total.get(),
+        "rows": rows,
+    });
+    let mut text = serde_json::to_string_pretty(&document)
+        .map_err(|error| Error::Format(error.to_string()))?;
     text.push('\n');
     Ok(text)
 }
@@ -232,30 +258,41 @@ mod tests {
     }
 
     #[test]
-    fn a_tsv_leads_with_the_name() {
-        let text = delimited_text(&rows(), '\t', true);
+    fn a_tsv_leads_with_the_name_and_names_the_unit() {
+        let text = delimited_text(&rows(), '\t', true, Unit::Milliseconds);
         assert_eq!(
             text,
-            "name\tself\ttotal\tsamples\n\
-             malloc\t30.0\t90.0\t3\n\
-             libc.so.6`memcpy\t10.0\t10.0\t1\n"
+            "name\tself_ms\ttotal_ms\tsamples\n\
+             malloc\t30\t90\t3\n\
+             libc.so.6`memcpy\t10\t10\t1\n"
         );
     }
 
     #[test]
+    fn a_pipeline_number_does_not_lose_its_decimals() {
+        let text = delimited_text(
+            &[row("tiny", 0.04, 0.0, 1)],
+            '\t',
+            false,
+            Unit::Milliseconds,
+        );
+        assert_eq!(text, "tiny\t0.04\t0\t1\n");
+    }
+
+    #[test]
     fn a_csv_quotes_what_it_must() {
-        let text = delimited_text(&rows(), ',', false);
-        assert_eq!(text, "malloc,30.0,90.0,3\nlibc.so.6`memcpy,10.0,10.0,1\n");
-        let quoted = delimited_text(&[row("a,b", 0.0, 0.0, 0)], ',', false);
-        assert_eq!(quoted, "\"a,b\",0.0,0.0,0\n");
-        let quotes = delimited_text(&[row("a\"b", 0.0, 0.0, 0)], ',', false);
-        assert_eq!(quotes, "\"a\"\"b\",0.0,0.0,0\n");
+        let text = delimited_text(&rows(), ',', false, Unit::Milliseconds);
+        assert_eq!(text, "malloc,30,90,3\nlibc.so.6`memcpy,10,10,1\n");
+        let quoted = delimited_text(&[row("a,b", 0.0, 0.0, 0)], ',', false, Unit::Samples);
+        assert_eq!(quoted, "\"a,b\",0,0,0\n");
+        let quotes = delimited_text(&[row("a\"b", 0.0, 0.0, 0)], ',', false, Unit::Samples);
+        assert_eq!(quotes, "\"a\"\"b\",0,0,0\n");
     }
 
     #[test]
     fn a_tab_inside_a_name_does_not_break_the_columns() {
-        let text = delimited_text(&[row("a\tb\nc", 0.0, 0.0, 0)], '\t', false);
-        assert_eq!(text, "a b c\t0.0\t0.0\t0\n");
+        let text = delimited_text(&[row("a\tb\nc", 0.0, 0.0, 0)], '\t', false, Unit::Samples);
+        assert_eq!(text, "a b c\t0\t0\t0\n");
     }
 
     #[test]
@@ -281,24 +318,28 @@ mod tests {
     }
 
     #[test]
-    fn json_carries_shares_and_the_unit() {
+    fn json_carries_the_unit_once_and_shares_per_row() {
         let text = json_text(&rows(), Unit::Milliseconds, Weight::new(100.0)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let first = &parsed[0];
+        assert_eq!(parsed["unit"], "ms");
+        assert_eq!(parsed["total"], 100.0);
+        let first = &parsed["rows"][0];
         assert_eq!(first["name"], "malloc");
         assert_eq!(first["samples"], 3);
-        assert_eq!(first["unit"], "ms");
+        assert_eq!(first["self"], 30.0);
         let share = first["self_share"].as_f64().unwrap();
         assert!((share - 0.3).abs() < 1e-9, "{share}");
     }
 
     #[test]
-    fn an_empty_result_is_an_empty_list() {
+    fn an_empty_result_keeps_the_envelope() {
         let text = json_text(&[], Unit::Milliseconds, Weight::ZERO).unwrap();
-        assert_eq!(text.trim(), "[]");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["unit"], "ms");
+        assert_eq!(parsed["rows"].as_array().unwrap().len(), 0);
         assert_eq!(
-            delimited_text(&[], '\t', true),
-            "name\tself\ttotal\tsamples\n"
+            delimited_text(&[], '\t', true, Unit::Milliseconds),
+            "name\tself_ms\ttotal_ms\tsamples\n"
         );
     }
 }

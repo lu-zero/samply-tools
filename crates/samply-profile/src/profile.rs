@@ -14,6 +14,13 @@ use serde_json::Value;
 /// time-based sampling counts milliseconds, event-based sampling counts
 /// samples, cycles or instructions, and an imported `perf.data` counts
 /// whatever its events count.
+///
+/// A live samply recording writes `weightType: "samples"` and a sampling
+/// interval in `meta.interval` milliseconds, so its weights are counts that
+/// the reader scales: one sample is `interval` milliseconds. The rule is in
+/// [`Profile::open`]'s reader, once, and [`Unit::Milliseconds`] is what a
+/// recording produces. `Samples` is for a weight that already counts events
+/// and has no interval to scale by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
     /// Milliseconds, from a time-based sampling interval.
@@ -74,6 +81,10 @@ impl Weight {
     /// This weight as a share of `total`, between 0 and 1.
     ///
     /// Zero when `total` is zero, so callers can format it without a guard.
+    /// `total` must come from the same profile: a weight from one profile
+    /// divided by another's total is meaningless, and nothing here can tell
+    /// the units apart. Callers holding two profiles pass both totals
+    /// explicitly, as [`crate::query::DiffRow`] does.
     pub fn share_of(self, total: Weight) -> f64 {
         if total.0 > 0.0 { self.0 / total.0 } else { 0.0 }
     }
@@ -220,6 +231,16 @@ impl Profile {
             .map(|thread| thread.process.as_str())
             .unwrap_or(UNKNOWN)
     }
+
+    /// How many frames the profile's `frameTable` holds.
+    pub(crate) fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Whether the profile's own tables name `frame`.
+    pub(crate) fn frame_has_name(&self, frame: u32) -> bool {
+        self.frame_name(frame) != UNKNOWN
+    }
 }
 
 /// A profile file and the [`Profile`] read from it.
@@ -239,7 +260,10 @@ impl Source {
     /// not implemented rather than misread as JSON.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, Error> {
         let path = path.into();
-        let bytes = std::fs::read(&path)?;
+        let bytes = std::fs::read(&path).map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
         let profile = read_profile(&bytes)?;
         Ok(Self { path, profile })
     }
@@ -264,6 +288,13 @@ pub struct Row {
     /// The weight of the samples whose innermost frame is this row.
     pub self_weight: Weight,
     /// The weight of every sample whose stack contains this row.
+    ///
+    /// Inclusive: a sample counts once per *group* it passes through, so this
+    /// is not a partition of the run. With `--group-by dso` one sample can
+    /// contribute to two rows at two stack depths, and the column can sum
+    /// past [`Profile::total_weight`]; with `--group-by symbol` the sum over
+    /// rows is the run's weight counted once per stack depth. Both are the
+    /// inclusive totals `perf report` prints, not a bug.
     pub total_weight: Weight,
     /// How many samples contributed to `self_weight`.
     pub samples: u64,
@@ -284,10 +315,20 @@ impl Row {
 /// What can go wrong reading a profile or running a query.
 #[derive(Debug)]
 pub enum Error {
-    /// The file could not be read.
-    Io(std::io::Error),
+    /// A file could not be read or written.
+    Io {
+        /// The file that failed, when the caller knows it.
+        path: PathBuf,
+        /// Why it failed.
+        source: std::io::Error,
+    },
     /// The file does not hold what it claims to.
     Format(String),
+    /// The command line asked for something that cannot be done.
+    ///
+    /// Distinct from [`Error::Format`]: the input was fine, the request was
+    /// not. The two profiles of a diff counting different units belong here.
+    Usage(String),
     /// The engine does not do this yet.
     Unimplemented(&'static str),
 }
@@ -295,8 +336,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(error) => write!(f, "{error}"),
+            Error::Io { path, source } if path.as_os_str().is_empty() => write!(f, "{source}"),
+            Error::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Error::Format(message) => write!(f, "malformed profile: {message}"),
+            Error::Usage(message) => f.write_str(message),
             Error::Unimplemented(what) => write!(f, "not implemented yet: {what}"),
         }
     }
@@ -305,15 +348,20 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(error) => Some(error),
+            Error::Io { source, .. } => Some(source),
             _ => None,
         }
     }
 }
 
 impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self {
-        Error::Io(error)
+    /// An I/O error with no path attached; a caller that knows the file
+    /// attaches it, and the message then names it.
+    fn from(source: std::io::Error) -> Self {
+        Error::Io {
+            path: PathBuf::new(),
+            source,
+        }
     }
 }
 

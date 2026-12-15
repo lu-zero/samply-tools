@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::path::Path;
 
 use samply_profile::profile::{Error, Source};
-use samply_profile::query::{self, Filter, Query, SortKey};
+use samply_profile::query::{self, DiffRow, Filter, Query};
 use samply_profile::symbols::{self, Symbols};
 
 use crate::cli::{Attr, Cli, Command, Diff, Fold, Global, Stat, Top, Tree};
@@ -38,14 +38,7 @@ pub fn run(cli: Cli) -> Result<Outcome, Error> {
 
 fn top(global: &Global, args: Top) -> Result<Outcome, Error> {
     let query = Query {
-        self_time: args.self_time,
-        sort: if args.samples {
-            SortKey::Samples
-        } else if args.self_time {
-            SortKey::SelfTime
-        } else {
-            SortKey::Total
-        },
+        sort: args.sort,
         limit: Some(args.limit),
         filter: filter(args.matcher.as_deref())?,
         ..Query::default()
@@ -54,7 +47,9 @@ fn top(global: &Global, args: Top) -> Result<Outcome, Error> {
 
     let (source, _symbols) = open(global, &args.profile)?;
     let rows = query::rows(source.profile(), &query)?;
-    Out::new(global)?.rows(&rows, source.profile())?;
+    let mut out = Out::new(global)?;
+    out.rows(&rows, source.profile())?;
+    out.finish()?;
     Ok(Outcome::Ok)
 }
 
@@ -70,7 +65,9 @@ fn stat(global: &Global, args: Stat) -> Result<Outcome, Error> {
 
     let (source, _symbols) = open(global, &args.profile)?;
     let rows = query::rows(source.profile(), &query)?;
-    Out::new(global)?.rows(&rows, source.profile())?;
+    let mut out = Out::new(global)?;
+    out.rows(&rows, source.profile())?;
+    out.finish()?;
     Ok(Outcome::Ok)
 }
 
@@ -84,7 +81,9 @@ fn tree(global: &Global, args: Tree) -> Result<Outcome, Error> {
 
     let (source, _symbols) = open(global, &args.profile)?;
     let tree = query::tree(source.profile(), &query, args.direction, args.depth)?;
-    Out::new(global)?.tree(&tree)?;
+    let mut out = Out::new(global)?;
+    out.tree(&tree)?;
+    out.finish()?;
     Ok(Outcome::Ok)
 }
 
@@ -106,6 +105,7 @@ fn attr(global: &Global, args: Attr) -> Result<Outcome, Error> {
         let rows = query::rows(source.profile(), &query)?;
         out.rows(&rows, source.profile())?;
     }
+    out.finish()?;
     Ok(Outcome::Ok)
 }
 
@@ -119,8 +119,19 @@ fn diff(global: &Global, args: Diff) -> Result<Outcome, Error> {
 
     let (base, _base_symbols) = open(global, &args.base)?;
     let (new, _new_symbols) = open(global, &args.new)?;
-    let mut rows = query::diff(base.profile(), new.profile(), &query, args.threshold.get())?;
+    let all = query::diff(base.profile(), new.profile(), &query)?;
 
+    // The gate judges every matched row, before `--threshold` trims what is
+    // shown: raising the report threshold must not silence a regression.
+    let regressed = args.fail_on_regression
+        && all
+            .iter()
+            .any(|row| row.change > args.regression_threshold.get());
+
+    let mut rows: Vec<DiffRow> = all
+        .into_iter()
+        .filter(|row| row.change.abs() >= args.threshold.get())
+        .collect();
     if args.by_delta {
         rows.sort_by(|a, b| {
             b.delta
@@ -131,10 +142,10 @@ fn diff(global: &Global, args: Diff) -> Result<Outcome, Error> {
         });
     }
 
-    Out::new(global)?.diff(&rows, new.profile())?;
+    let mut out = Out::new(global)?;
+    out.diff(&rows, base.profile(), new.profile())?;
+    out.finish()?;
 
-    let regressed =
-        args.fail_on_regression && rows.iter().any(|row| row.change > args.threshold.get());
     Ok(if regressed {
         Outcome::Regressed
     } else {
@@ -152,18 +163,30 @@ fn fold(global: &Global, args: Fold) -> Result<Outcome, Error> {
 
     let (source, _symbols) = open(global, &args.profile)?;
     let text = query::folded(source.profile(), &query)?;
-    Out::new(global)?.text(&text)?;
+    let mut out = Out::new(global)?;
+    out.text(&text)?;
+    out.finish()?;
     Ok(Outcome::Ok)
 }
 
 /// Open the profile and the symbol source that names its frames.
 ///
-/// The [`Symbols`] must outlive the query: a server-backed source answers
-/// lookups while the rows are being built, so dropping it early would leave
-/// frames unnamed.
+/// [`Symbols`] is a report today, not an input: rows read the names the
+/// profile already carries, and a sidecar or server can only add to them.
+/// It comes back so the caller has the source at hand when `tree` learns to
+/// annotate what the profile could not name.
 fn open(global: &Global, path: &Path) -> Result<(Source, Symbols), Error> {
     let source = Source::open(path)?;
-    let symbols = symbols::attach(source.profile(), global.symbols)?;
+    let symbols = symbols::attach(&source, global.symbols)?;
+    if global.verbose {
+        let coverage = symbols.coverage();
+        if coverage.total > 0 {
+            eprintln!(
+                "symbols: {}/{} frames named",
+                coverage.resolved, coverage.total
+            );
+        }
+    }
     Ok((source, symbols))
 }
 
