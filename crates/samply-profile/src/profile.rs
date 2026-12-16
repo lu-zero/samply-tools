@@ -342,6 +342,11 @@ impl Source {
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
+
+    /// Take the profile, dropping the path with the rest of the source.
+    pub fn into_profile(self) -> Profile {
+        self.profile
+    }
 }
 
 /// One aggregated line: a frame or a group, and the weight under it.

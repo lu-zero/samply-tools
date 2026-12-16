@@ -31,25 +31,24 @@ fn load(global: &Global, args: Load) -> Result<(), Error> {
         eprintln!("Reading {}", args.profile.display());
     }
     let source = Source::open(args.profile)?;
-    app(global, &source)
+    app(global, source)
 }
 
 /// The terminal itself.
 ///
-/// A browser needs a terminal to draw in; with its output redirected, say so
-/// instead of writing escape codes into the file.
-fn app(global: &Global, source: &Source) -> Result<(), Error> {
-    if !std::io::stdout().is_terminal() {
+/// A browser needs a terminal to draw in and to read keys from; with either
+/// redirected, say so instead of writing escape codes into a file or waiting
+/// for keys that never come.
+fn app(global: &Global, source: Source) -> Result<(), Error> {
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err(Error::Usage(
-            "the terminal interface needs a terminal (stdout is not a tty)".to_owned(),
+            "the terminal interface needs a terminal (stdin and stdout must be a tty)".to_owned(),
         ));
     }
-    let symbols = symbols::attach(source, global.symbols)?;
-    let mut app = App::new(
-        source.path().to_path_buf(),
-        source.profile().clone(),
-        symbols,
-    );
+    let path = source.path().to_path_buf();
+    let symbols = symbols::attach(&source, global.symbols)?;
+    // Moved, not cloned: a 300k-sample profile is not worth two copies.
+    let mut app = App::new(path, source.into_profile(), symbols);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app);
     ratatui::restore();
