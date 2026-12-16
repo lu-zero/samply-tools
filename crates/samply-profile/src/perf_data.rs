@@ -12,15 +12,23 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use framehop::aarch64::{CacheAarch64, UnwindRegsAarch64, UnwinderAarch64};
+use framehop::{ExplicitModuleSectionInfo, FrameAddress, Module};
 use linux_perf_data::linux_perf_event_reader::{
-    CpuMode, EventRecord, Mmap2FileId, SampleFormat, constants::PERF_CONTEXT_MAX,
+    CpuMode, EventRecord, Mmap2FileId, RawData, Regs, SampleFormat,
+    constants::{
+        PERF_CONTEXT_MAX, PERF_REG_ARM64_LR, PERF_REG_ARM64_PC, PERF_REG_ARM64_SP,
+        PERF_REG_ARM64_X29,
+    },
 };
 use linux_perf_data::{
     AttributeDescription, DsoInfo, DsoKey, Endianness, PerfFileReader, PerfFileRecord,
 };
+use object::{Object, ObjectSection, ObjectSegment, SectionKind};
 
 use super::{Error, FLAG_HAS_ADDRESS, Frame, Lib, Profile, Sample, Stack, Thread, Unit, Weight};
 
@@ -47,8 +55,12 @@ pub(crate) fn read_from<R: Read + Seek>(reader: R) -> Result<Profile, Error> {
     let main_attr = main_event(attributes)?;
     let unit = unit_of(attributes[main_attr].name.as_deref());
     let endian = perf_file.endian();
+    // Only aarch64 has a register layout and unwind rules wired in here. Any
+    // other architecture keeps the old callchain-or-IP behaviour rather than
+    // interpreting its registers as aarch64 ones.
+    let unwind = matches!(perf_file.arch(), Ok(Some("aarch64")));
     let build_ids = perf_file.build_ids().unwrap_or_default();
-    let mut builder = Builder::new(endian, build_ids, unit);
+    let mut builder = Builder::new(endian, build_ids, unit, unwind);
 
     loop {
         let record = record_iter
@@ -74,7 +86,21 @@ pub(crate) fn read_from<R: Read + Seek>(reader: R) -> Result<Profile, Error> {
                                 .filter_map(|index| chain.get(index))
                                 .collect::<Vec<_>>()
                         });
-                        builder.sample(pid, tid, sample.ip, sample.period, callchain.as_deref());
+                        let unwind = match (
+                            sample.user_regs.as_ref().and_then(user_regs),
+                            sample.user_stack.map(|(stack, _)| stack),
+                        ) {
+                            (Some(regs), Some(stack)) => Some(UnwindInput { regs, stack }),
+                            _ => None,
+                        };
+                        builder.sample(
+                            pid,
+                            tid,
+                            sample.ip,
+                            sample.period,
+                            callchain.as_deref(),
+                            unwind,
+                        );
                     }
                     EventRecord::Comm(comm) => {
                         let name = comm.name.as_slice();
@@ -191,6 +217,9 @@ struct Mapping {
     end: u64,
     page_offset: u64,
     lib: u32,
+    /// The path the mapping was recorded with, for opening its file when a
+    /// stack needs unwinding. `None` for mappings perf did not name.
+    path: Option<PathBuf>,
 }
 
 /// One thread, before its comm is final.
@@ -238,10 +267,25 @@ struct Builder {
     stack_index: HashMap<(u32, Option<u32>), u32>,
     samples: Vec<Sample>,
     total_weight: Weight,
+    /// Whether this file's architecture can be unwound.
+    unwind: bool,
+    /// One unwinder per process, holding only the modules that process mapped.
+    unwinders: HashMap<i32, UnwinderAarch64<Vec<u8>>>,
+    /// Unwind rules shared by every process's unwinder.
+    unwind_cache: CacheAarch64,
+    /// Mappings whose module file has already been opened, or tried and
+    /// failed, and whether it worked. A missing file is remembered so it is
+    /// not retried per frame.
+    module_state: HashMap<(i32, u64), bool>,
 }
 
 impl Builder {
-    fn new(endian: Endianness, build_ids: HashMap<DsoKey, DsoInfo>, unit: Unit) -> Self {
+    fn new(
+        endian: Endianness,
+        build_ids: HashMap<DsoKey, DsoInfo>,
+        unit: Unit,
+        unwind: bool,
+    ) -> Self {
         Self {
             endian,
             unit,
@@ -261,6 +305,10 @@ impl Builder {
             stack_index: HashMap::new(),
             samples: Vec::new(),
             total_weight: Weight::ZERO,
+            unwind,
+            unwinders: HashMap::new(),
+            unwind_cache: CacheAarch64::new(),
+            module_state: HashMap::new(),
         }
     }
 
@@ -305,6 +353,8 @@ impl Builder {
             end: address.saturating_add(length),
             page_offset,
             lib,
+            path: (!path.is_empty())
+                .then(|| PathBuf::from(String::from_utf8_lossy(path).into_owned())),
         };
         if pid < 0 {
             self.kernel.push(mapping);
@@ -338,6 +388,12 @@ impl Builder {
     /// The callchain is leaf-first, as perf writes it; the stack table is
     /// built so a node's parent is its caller, exactly like the JSON reader's
     /// `prefixOffset` column.
+    ///
+    /// A callchain with fewer than two frames is what perf writes when it
+    /// could not walk the stack. When the sample carries the user registers
+    /// and the user stack bytes, the stack is unwound from them instead, and
+    /// the result joins the same table. Without registers or stack bytes the
+    /// old instruction-pointer fallback is unchanged.
     fn sample(
         &mut self,
         pid: i32,
@@ -345,6 +401,7 @@ impl Builder {
         ip: Option<u64>,
         period: Option<u64>,
         callchain: Option<&[u64]>,
+        unwind: Option<UnwindInput<'_>>,
     ) {
         if tid == 0 {
             return;
@@ -359,6 +416,20 @@ impl Builder {
             // addresses; they are all at or above this value.
             .filter(|address| *address < PERF_CONTEXT_MAX)
             .collect();
+
+        if addresses.len() < 2
+            && let Some(UnwindInput { regs, stack }) = unwind
+        {
+            let unwound = self.unwind(pid, regs, stack);
+            if unwound.len() > 1 {
+                // The unwinder starts at the same instruction pointer the
+                // callchain (when it has one) already holds; keep it once.
+                let skip = usize::from(addresses.first() == unwound.first());
+                addresses.extend(unwound.into_iter().skip(skip));
+                addresses.truncate(MAX_UNWIND_DEPTH);
+            }
+        }
+
         if addresses.is_empty()
             && let Some(ip) = ip
         {
@@ -381,6 +452,89 @@ impl Builder {
             stack: parent,
             weight,
         });
+    }
+
+    /// Unwind the user stack of one sample, leaf first.
+    ///
+    /// The first address is always the instruction pointer. Callers follow
+    /// only while the unwinder can read the next return address; a garbage
+    /// stack, a missing module file or a truncated unwind ends the walk and
+    /// keeps what was recovered. The depth is capped, so a stack that loops
+    /// cannot run forever.
+    fn unwind(&mut self, pid: i32, regs: UserRegs, stack: RawData<'_>) -> Vec<u64> {
+        if !self.unwind || stack.is_empty() {
+            return Vec::new();
+        }
+        let mut unwinder = self.unwinders.remove(&pid).unwrap_or_default();
+        let mut cache = std::mem::take(&mut self.unwind_cache);
+        let mut unwind_regs = UnwindRegsAarch64::new(regs.lr, regs.sp, regs.fp);
+        let mut reader = StackReader {
+            data: stack,
+            sp: regs.sp,
+            endian: self.endian,
+        };
+        let mut read_stack = |address: u64| reader.read(address);
+        let frames = walk_frames(regs.pc, |address| {
+            if !self.ensure_module(&mut unwinder, pid, address.address_for_lookup()) {
+                return None;
+            }
+            unwinder
+                .unwind_frame(address, &mut unwind_regs, &mut cache, &mut read_stack)
+                .ok()
+                .flatten()
+        });
+        self.unwind_cache = cache;
+        self.unwinders.insert(pid, unwinder);
+        frames
+    }
+
+    /// Make the module containing `address` available to `unwinder`.
+    ///
+    /// The module's file is opened only when a stack first reaches it, and a
+    /// missing or unreadable file means the walk stops there: the profile is
+    /// never failed over a module it could not open.
+    ///
+    /// Returns whether the module for `address` is available to `unwinder`.
+    fn ensure_module(
+        &mut self,
+        unwinder: &mut UnwinderAarch64<Vec<u8>>,
+        pid: i32,
+        address: u64,
+    ) -> bool {
+        if !self.unwind {
+            return false;
+        }
+        let Some(mapping) = self.mapping(pid, address) else {
+            return false;
+        };
+        let key = (pid, mapping.start);
+        if let Some(&loaded) = self.module_state.get(&key) {
+            return loaded;
+        }
+        let mapping = mapping.clone();
+        let Some(path) = mapping.path.as_deref() else {
+            self.module_state.insert(key, false);
+            return false;
+        };
+        match module_for_mapping(path, &mapping) {
+            Some(module) => {
+                unwinder.add_module(module);
+                self.module_state.insert(key, true);
+                true
+            }
+            None => {
+                self.module_state.insert(key, false);
+                false
+            }
+        }
+    }
+
+    /// The mapping containing `address`, from the process or the kernel.
+    fn mapping(&self, pid: i32, address: u64) -> Option<&Mapping> {
+        self.mappings
+            .get(&pid)
+            .and_then(|mappings| find_mapping(mappings, address))
+            .or_else(|| find_mapping(&self.kernel, address))
     }
 
     /// The index of a thread, adding it on first sight.
@@ -514,6 +668,200 @@ fn find_mapping(mappings: &[Mapping], address: u64) -> Option<&Mapping> {
         .find(|mapping| mapping.start <= address && address < mapping.end)
 }
 
+/// The most frames one sample may unwind to, the instruction pointer included.
+///
+/// A corrupt or looping stack would otherwise walk forever; a real stack is
+/// far shallower than this.
+const MAX_UNWIND_DEPTH: usize = 128;
+
+/// The aarch64 user registers unwinding needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UserRegs {
+    pc: u64,
+    lr: u64,
+    sp: u64,
+    fp: u64,
+}
+
+/// What a sample carries for unwinding: its registers and its stack bytes.
+struct UnwindInput<'a> {
+    regs: UserRegs,
+    stack: RawData<'a>,
+}
+
+/// The registers of a sample, when it recorded all of them.
+///
+/// `perf` writes a register mask and only the registers in it. A sample that
+/// is missing one of these cannot be unwound reliably, so it is left to the
+/// callchain-or-IP path.
+fn user_regs(regs: &Regs<'_>) -> Option<UserRegs> {
+    Some(UserRegs {
+        pc: regs.get(PERF_REG_ARM64_PC)?,
+        lr: regs.get(PERF_REG_ARM64_LR)?,
+        sp: regs.get(PERF_REG_ARM64_SP)?,
+        fp: regs.get(PERF_REG_ARM64_X29)?,
+    })
+}
+
+/// The user stack bytes of a sample, read relative to the stack pointer.
+struct StackReader<'a> {
+    data: RawData<'a>,
+    sp: u64,
+    endian: Endianness,
+}
+
+impl StackReader<'_> {
+    /// The 64-bit word at `address`, or `Err` when it is outside the copied
+    /// stack bytes. Every failure is recoverable: the walk just stops.
+    fn read(&mut self, address: u64) -> Result<u64, ()> {
+        let offset = address.checked_sub(self.sp).ok_or(())?;
+        let offset = usize::try_from(offset).map_err(|_| ())?;
+        let mut data = self.data;
+        data.skip(offset).map_err(|_| ())?;
+        let mut bytes = [0u8; 8];
+        data.read_exact(&mut bytes).map_err(|_| ())?;
+        Ok(match self.endian {
+            Endianness::LittleEndian => u64::from_le_bytes(bytes),
+            Endianness::BigEndian => u64::from_be_bytes(bytes),
+        })
+    }
+}
+
+/// Walk a stack from `pc`, collecting frames until `step` gives up or the
+/// depth cap is reached.
+fn walk_frames<F>(pc: u64, mut step: F) -> Vec<u64>
+where
+    F: FnMut(FrameAddress) -> Option<FrameAddress>,
+{
+    let mut frames = vec![pc];
+    let mut address = FrameAddress::InstructionPointer(pc);
+    while frames.len() < MAX_UNWIND_DEPTH {
+        let Some(next) = step(address) else {
+            break;
+        };
+        frames.push(next.address());
+        address = next;
+    }
+    frames
+}
+
+/// One module of a process, read from its mapped ELF file.
+///
+/// `None` for any file that cannot be read or parsed; the caller treats that
+/// as "cannot unwind further", not as an error.
+fn module_for_mapping(path: &Path, mapping: &Mapping) -> Option<Module<Vec<u8>>> {
+    let bytes = std::fs::read(path).ok()?;
+    let file = object::File::parse(bytes.as_slice()).ok()?;
+
+    let size = mapping.end.saturating_sub(mapping.start);
+    let base_avma = compute_vma_bias(&file, mapping.page_offset, mapping.start, size)?;
+
+    let text = file.section_by_name(".text");
+    let eh_frame = file.section_by_name(".eh_frame");
+    let eh_frame_hdr = file.section_by_name(".eh_frame_hdr");
+    let debug_frame = file.section_by_name(".debug_frame");
+    let got = file.section_by_name(".got");
+
+    let eh_frame_data = eh_frame.as_ref().and_then(section_data);
+    let debug_frame_data = if eh_frame_data.is_none() {
+        debug_frame.as_ref().and_then(section_data)
+    } else {
+        None
+    };
+
+    let section_info = ExplicitModuleSectionInfo {
+        // ELF addresses are stated from zero; `base_avma` is the load bias.
+        base_svma: 0,
+        text_svma: text.as_ref().map(section_range),
+        // The .text bytes are only used for prologue analysis on macOS and
+        // Windows; the address range is what DWARF CFI needs here.
+        text: None,
+        stubs_svma: None,
+        stub_helper_svma: None,
+        got_svma: got.as_ref().map(section_range),
+        unwind_info: None,
+        eh_frame_svma: eh_frame.as_ref().map(section_range),
+        eh_frame: eh_frame_data,
+        eh_frame_hdr_svma: eh_frame_hdr.as_ref().map(section_range),
+        eh_frame_hdr: eh_frame_hdr.as_ref().and_then(section_data),
+        debug_frame: debug_frame_data,
+        text_segment_svma: None,
+        text_segment: None,
+        pdata: None,
+        rdata_svma: None,
+        rdata: None,
+        xdata_svma: None,
+        xdata: None,
+    };
+
+    Some(Module::new(
+        path.display().to_string(),
+        mapping.start..mapping.end,
+        base_avma,
+        section_info,
+    ))
+}
+
+/// One section's address range, as the unwinder states addresses.
+fn section_range<'data, S: ObjectSection<'data>>(section: &S) -> Range<u64> {
+    let start = section.address();
+    start..start.saturating_add(section.size())
+}
+
+/// One section's bytes, copied so the file mapping is not kept alive.
+fn section_data<'data, S: ObjectSection<'data>>(section: &S) -> Option<Vec<u8>> {
+    section
+        .uncompressed_data()
+        .ok()
+        .map(|data| data.into_owned())
+}
+
+/// The bias between a file's stated addresses (SVMAs) and where it is mapped
+/// (AVMAs), from the segment that covers the mapping.
+///
+/// perf records the file offset a mapping starts at, and the file itself says
+/// which SVMA that offset belongs to. Without the segments (a synthetic JIT
+/// `.so`), the text sections are the fallback. A mapping that overlaps no
+/// known range gives no bias, and the module is left out.
+fn compute_vma_bias<'data, O: Object<'data>>(
+    file: &O,
+    mapping_file_offset: u64,
+    mapping_avma: u64,
+    mapping_size: u64,
+) -> Option<u64> {
+    let mut contributions: Vec<(u64, u64, u64)> = file
+        .segments()
+        .map(|segment| {
+            let (file_offset, size) = segment.file_range();
+            (segment.address(), file_offset, size)
+        })
+        .collect();
+    if contributions.is_empty() {
+        contributions = file
+            .sections()
+            .filter(|section| section.kind() == SectionKind::Text)
+            .filter_map(|section| {
+                let (file_offset, size) = section.file_range()?;
+                Some((section.address(), file_offset, size))
+            })
+            .collect();
+    }
+
+    let mapping_end = mapping_file_offset.saturating_add(mapping_size);
+    let (svma, file_offset, _) = contributions.into_iter().find(|(_, file_offset, size)| {
+        let end = file_offset.saturating_add(*size);
+        (*file_offset <= mapping_file_offset && mapping_end <= end)
+            || (mapping_file_offset <= *file_offset && end <= mapping_end)
+    })?;
+
+    let reference_avma = if file_offset > mapping_file_offset {
+        mapping_avma.checked_add(file_offset - mapping_file_offset)?
+    } else {
+        mapping_avma.checked_sub(mapping_file_offset - file_offset)?
+    };
+    Some(reference_avma.wrapping_sub(svma))
+}
+
 /// A build ID as the breakpad text a profile spells it with.
 ///
 /// An ELF build ID is not a UUID, but breakpad and the symbol servers treat
@@ -560,7 +908,7 @@ mod tests {
     use super::*;
 
     fn builder() -> Builder {
-        Builder::new(Endianness::LittleEndian, HashMap::new(), Unit::Events)
+        Builder::new(Endianness::LittleEndian, HashMap::new(), Unit::Events, true)
     }
 
     #[test]
@@ -606,7 +954,14 @@ mod tests {
             CpuMode::User,
         );
         // Leaf-first: 0x1100 is the innermost frame, 0x1000 its caller.
-        builder.sample(100, 101, Some(0x1100), Some(7), Some(&[0x1100, 0x1000]));
+        builder.sample(
+            100,
+            101,
+            Some(0x1100),
+            Some(7),
+            Some(&[0x1100, 0x1000]),
+            None,
+        );
         let profile = builder.finish();
 
         assert_eq!(profile.unit(), Unit::Events);
@@ -646,6 +1001,7 @@ mod tests {
             None,
             Some(1),
             Some(&[0x1100, PERF_CONTEXT_MAX, 0x1000]),
+            None,
         );
         let profile = builder.finish();
         let leaf = profile.samples()[0].stack.unwrap();
@@ -667,7 +1023,7 @@ mod tests {
             b"/usr/lib/libc.so.6",
             CpuMode::User,
         );
-        builder.sample(1, 1, Some(0x1234), Some(1), Some(&[]));
+        builder.sample(1, 1, Some(0x1234), Some(1), Some(&[]), None);
         let profile = builder.finish();
         let leaf = profile.samples()[0].stack.unwrap();
         assert_eq!(profile.frame_name(leaf), "libc.so.6+0x234");
@@ -677,7 +1033,7 @@ mod tests {
     #[test]
     fn a_missing_period_weighs_one() {
         let mut builder = builder();
-        builder.sample(1, 1, None, None, Some(&[0x1234]));
+        builder.sample(1, 1, None, None, Some(&[0x1234]), None);
         let profile = builder.finish();
         assert_eq!(profile.total_weight(), Weight::new(1.0));
     }
@@ -685,7 +1041,7 @@ mod tests {
     #[test]
     fn an_unmapped_address_is_unknown() {
         let mut builder = builder();
-        builder.sample(1, 1, None, Some(1), Some(&[0x1234]));
+        builder.sample(1, 1, None, Some(1), Some(&[0x1234]), None);
         let profile = builder.finish();
         let leaf = profile.samples()[0].stack.unwrap();
         assert_eq!(profile.frame_name(leaf), "[unknown]");
@@ -705,7 +1061,7 @@ mod tests {
             b"[kernel.kallsyms]_text",
             CpuMode::Kernel,
         );
-        builder.sample(42, 42, None, Some(1), Some(&[0xffff_8000_0000_0100]));
+        builder.sample(42, 42, None, Some(1), Some(&[0xffff_8000_0000_0100]), None);
         let profile = builder.finish();
         let leaf = profile.samples()[0].stack.unwrap();
         assert_eq!(profile.frame_name(leaf), "[kernel.kallsyms]+0x100");
@@ -724,8 +1080,8 @@ mod tests {
             b"/usr/lib/libc.so.6",
             CpuMode::User,
         );
-        builder.sample(1, 1, None, Some(1), Some(&[0x1100, 0x1000]));
-        builder.sample(1, 1, None, Some(1), Some(&[0x1100, 0x1000]));
+        builder.sample(1, 1, None, Some(1), Some(&[0x1100, 0x1000]), None);
+        builder.sample(1, 1, None, Some(1), Some(&[0x1100, 0x1000]), None);
         let profile = builder.finish();
         assert_eq!(profile.samples().len(), 2);
         assert_eq!(profile.samples()[0].stack, profile.samples()[1].stack);
@@ -738,10 +1094,130 @@ mod tests {
     fn the_idle_thread_is_dropped() {
         let mut builder = builder();
         builder.comm(0, 0, "swapper".to_owned());
-        builder.sample(0, 0, None, Some(1), Some(&[0x1234]));
+        builder.sample(0, 0, None, Some(1), Some(&[0x1234]), None);
         let profile = builder.finish();
         assert_eq!(profile.sample_count(), 0);
         assert_eq!(profile.thread_count(), 0);
+    }
+
+    #[test]
+    fn a_sample_without_registers_keeps_the_ip_fallback() {
+        let mut builder = builder();
+        map(
+            &mut builder,
+            1,
+            0x1000,
+            0x1000,
+            0,
+            b"/usr/lib/libc.so.6",
+            CpuMode::User,
+        );
+        builder.sample(1, 1, Some(0x1234), Some(1), Some(&[]), None);
+        let profile = builder.finish();
+        let leaf = profile.samples()[0].stack.unwrap();
+        assert_eq!(profile.frame_name(leaf), "libc.so.6+0x234");
+        assert_eq!(profile.stack_parent(leaf), None);
+    }
+
+    #[test]
+    fn an_unwind_address_maps_to_its_module() {
+        let mut builder = builder();
+        map(
+            &mut builder,
+            7,
+            0x7f00_0000_0000,
+            0x2000,
+            0x1000,
+            b"/usr/lib/libc.so.6",
+            CpuMode::User,
+        );
+        let frame = builder.frame(7, 0x7f00_0000_0100);
+        let profile = builder.finish();
+        assert_eq!(profile.frame_name(frame), "libc.so.6+0x1100");
+        assert_eq!(profile.frame_dso(frame), "libc.so.6");
+        assert_eq!(profile.frame_address(frame), Some(0x1100));
+    }
+
+    #[test]
+    fn the_stack_reader_stays_inside_the_copied_stack() {
+        let stack = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let mut reader = StackReader {
+            data: RawData::from(&stack[..]),
+            sp: 0x1000,
+            endian: Endianness::LittleEndian,
+        };
+        assert_eq!(reader.read(0x1000), Ok(0x1122_3344_5566_7788));
+        // Before the stack pointer, and past the copied bytes.
+        assert_eq!(reader.read(0x0fff), Err(()));
+        assert_eq!(reader.read(0x1008), Err(()));
+    }
+
+    #[test]
+    fn the_unwind_walk_is_capped() {
+        let mut next = 0x1000u64;
+        let frames = walk_frames(0x1000, |_| {
+            next += 4;
+            FrameAddress::from_return_address(next)
+        });
+        assert_eq!(frames.len(), MAX_UNWIND_DEPTH);
+        assert_eq!(frames[0], 0x1000);
+    }
+
+    #[test]
+    fn a_missing_module_file_is_remembered_not_retried() {
+        let mut builder = builder();
+        map(
+            &mut builder,
+            1,
+            0x1000,
+            0x1000,
+            0,
+            b"/definitely/not/a/real/module.so",
+            CpuMode::User,
+        );
+        let mut unwinder = UnwinderAarch64::new();
+        assert!(!builder.ensure_module(&mut unwinder, 1, 0x1100));
+        assert!(!builder.ensure_module(&mut unwinder, 1, 0x1200));
+        assert_eq!(builder.module_state.len(), 1);
+        assert_eq!(builder.module_state.get(&(1, 0x1000)), Some(&false));
+    }
+
+    #[test]
+    fn garbage_stack_bytes_do_not_panic() {
+        let mut builder = builder();
+        map(
+            &mut builder,
+            1,
+            0x1000,
+            0x1000,
+            0,
+            b"/definitely/not/a/real/module.so",
+            CpuMode::User,
+        );
+        let stack = [0xffu8; 64];
+        builder.sample(
+            1,
+            1,
+            Some(0x1100),
+            Some(1),
+            Some(&[]),
+            Some(UnwindInput {
+                regs: UserRegs {
+                    pc: 0x1100,
+                    lr: 0x1000,
+                    sp: 0x2000,
+                    fp: 0x2000,
+                },
+                stack: RawData::from(&stack[..]),
+            }),
+        );
+        let profile = builder.finish();
+        assert_eq!(profile.sample_count(), 1);
+        // The module file is missing, so unwinding recovers nothing and the
+        // instruction pointer is the honest one-frame fallback.
+        let leaf = profile.samples()[0].stack.unwrap();
+        assert_eq!(profile.frame_name(leaf), "module.so+0x100");
+        assert_eq!(profile.stack_parent(leaf), None);
     }
 
     #[test]
