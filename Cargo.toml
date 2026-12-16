@@ -4,6 +4,7 @@ members = ["crates/samply-profile", "crates/samply-q", "crates/samply-tui"]
 
 [workspace.package]
 version = "0.1.0"
+repository = "https://github.com/lu-zero/samply-tools"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
