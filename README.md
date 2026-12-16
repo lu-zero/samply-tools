@@ -1,5 +1,7 @@
 # samply-tools
 
+[![CI](https://github.com/lu-zero/samply-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/lu-zero/samply-tools/actions/workflows/ci.yml)
+
 Two front ends over one engine, reading the profiles [samply] writes.
 
 - **`samply-q`** — scriptable extraction: hot frames, grouped sums, call trees,
