@@ -9,6 +9,12 @@ use debugid::DebugId;
 use json_slabs::{ParsedFile, SlabPlaceholder};
 use serde_json::Value;
 
+// A child module on purpose: the perf.data reader builds this module's
+// private tables directly instead of duplicating them. `#[path]` keeps the
+// file at `src/perf_data.rs`.
+#[path = "perf_data.rs"]
+pub(crate) mod perf_data;
+
 /// What a profile's weights count.
 ///
 /// Each thread's `weightType` decides it: absent or `"samples"` is a sample
@@ -319,17 +325,44 @@ impl Source {
     /// Read a profile from `path`.
     ///
     /// Accepts what samply writes and reads: `.json`, `.json.gz`, `.jslb`
-    /// and `.jslb.gz`. The extension is a hint only; the leading magic bytes
-    /// choose the reader, because samply 0.13.1 writes JSON even to a
-    /// `.jslb.gz` name. An imported `perf.data` is recognised and refused as
-    /// not implemented rather than misread as JSON.
+    /// and `.jslb.gz`, plus a Linux `perf.data`. The extension is a hint only;
+    /// the leading magic bytes choose the reader, because samply 0.13.1 writes
+    /// JSON even to a `.jslb.gz` name. A `perf.data` is streamed from the file
+    /// rather than read into memory, because it can be gigabytes.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, Error> {
         let path = path.into();
-        let bytes = std::fs::read(&path).map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let profile = read_profile(&bytes)?;
+        // Sniff the magic from the file itself: a perf.data is a stream of
+        // records and can be gigabytes, so it is never read into a Vec.
+        let mut magic = [0u8; 4];
+        let mut filled = 0;
+        {
+            let mut file = std::fs::File::open(&path).map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })?;
+            while filled < magic.len() {
+                match file.read(&mut magic[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => filled += read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(source) => {
+                        return Err(Error::Io {
+                            path: path.clone(),
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        let profile = if filled == magic.len() && &magic == b"PERF" {
+            perf_data::read(&path)?
+        } else {
+            let bytes = std::fs::read(&path).map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })?;
+            read_profile(&bytes)?
+        };
         Ok(Self { path, profile })
     }
 
@@ -539,7 +572,9 @@ pub(crate) fn read_profile(bytes: &[u8]) -> Result<Profile, Error> {
     if bytes.starts_with(JSLB_MAGIC) {
         Reader::jslb(bytes)?.profile()
     } else if bytes.starts_with(b"PERF") {
-        Err(Error::Unimplemented("the perf.data importer"))
+        // Already in memory, so parse from a cursor; `Source::open` streams
+        // the same file from disk instead.
+        perf_data::read_from(std::io::Cursor::new(bytes))
     } else {
         Reader::json(bytes)?.profile()
     }

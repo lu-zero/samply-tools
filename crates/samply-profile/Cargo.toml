@@ -10,6 +10,7 @@ license.workspace = true
 debugid = "0.8"
 flate2 = "1"
 json-slabs = "0.2"
+linux-perf-data = "0.13"
 serde_json.workspace = true
 winnow = "1"
 winnow-args.workspace = true
