@@ -99,6 +99,7 @@ impl App {
                 self.rows = rows;
                 self.selected = 0;
                 self.offset = 0;
+                self.message = None;
             }
             Err(error) => {
                 self.rows.clear();
@@ -192,7 +193,7 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.select(self.selected.saturating_sub(1)),
             KeyCode::PageDown => self.select(self.selected + self.viewport.max(1)),
             KeyCode::PageUp => self.select(self.selected.saturating_sub(self.viewport.max(1))),
-            KeyCode::Home | KeyCode::Char('g') if key.code == KeyCode::Home => self.select(0),
+            KeyCode::Home | KeyCode::Char('g') => self.select(0),
             KeyCode::End => self.select(usize::MAX),
             KeyCode::Char('s') => {
                 self.query.sort = match self.query.sort {
@@ -238,34 +239,46 @@ impl App {
         false
     }
 
-    /// Keep only the selected row's name, remembering where to pop back to.
+    /// Keep only the selected line's value, remembering where to pop back to.
+    ///
+    /// The field follows the grouping: a row grouped by thread holds a thread
+    /// name, and filtering it as `name` would select the wrong frames (or
+    /// none).
     fn zoom(&mut self) {
-        let Some(name) = self.selected_name() else {
+        let Some(name) = self.selected_name().map(str::to_owned) else {
             return;
         };
-        let text = format!("name == \"{}\"", escape(name));
-        match Filter::parse(&text) {
-            Ok(filter) => {
-                self.history.push(self.query.filter.clone());
-                self.query.filter = Some(filter);
-                self.reload();
-            }
+        let field = match self.query.group_by {
+            GroupBy::Symbol => "name",
+            GroupBy::Dso => "dso",
+            GroupBy::Thread => "thread",
+            GroupBy::Process => "process",
+            GroupBy::Category => "category",
+        };
+        match Filter::parse(&format!("{field} == \"{}\"", escape(&name))) {
+            Ok(filter) => self.apply_filter(Some(filter)),
             Err(error) => self.message = Some(error.to_string()),
         }
+    }
+
+    /// Apply a filter, pushing the one it replaces so Esc can undo it.
+    fn apply_filter(&mut self, filter: Option<Filter>) {
+        if self.query.filter == filter {
+            return;
+        }
+        self.history.push(self.query.filter.clone());
+        self.query.filter = filter;
+        self.reload();
     }
 
     /// Parse and apply a filter line, keeping the old one on a syntax error.
     fn set_filter(&mut self, text: &str) {
         if text.is_empty() {
-            self.query.filter = None;
-            self.reload();
+            self.apply_filter(None);
             return;
         }
         match Filter::parse(text) {
-            Ok(filter) => {
-                self.query.filter = Some(filter);
-                self.reload();
-            }
+            Ok(filter) => self.apply_filter(Some(filter)),
             Err(error) => self.message = Some(error.to_string()),
         }
     }
@@ -312,8 +325,9 @@ impl App {
         );
         frame.render_widget(Paragraph::new(title), header);
 
-        // The table needs the viewport before it can decide what to show.
-        self.viewport = body.height.saturating_sub(2) as usize; // header + margin
+        // The table needs the viewport before it can decide what to show:
+        // the border takes two lines and the header one.
+        self.viewport = body.height.saturating_sub(3) as usize;
         self.select(self.selected);
 
         let (rows, widths, headers): (Vec<TableRow>, Vec<Constraint>, Vec<String>) = match self.view
@@ -376,7 +390,9 @@ impl App {
             .header(TableRow::new(headers))
             .block(Block::bordered())
             .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-        let mut state = TableState::default().with_selected(Some(self.selected));
+        let mut state = TableState::default()
+            .with_selected(Some(self.selected))
+            .with_offset(self.offset);
         frame.render_stateful_widget(table, body, &mut state);
 
         let status = match &self.editing {
@@ -593,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_is_independent_per_view() {
+    fn switching_views_starts_at_the_top() {
         let mut app = app();
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected, 1);
@@ -603,6 +619,96 @@ mod tests {
         assert_eq!(app.selected, 1);
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn zoom_follows_the_grouping() {
+        let mut app = app();
+        // Grouped by dso, the selected line is a library name.
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.query.group_by, GroupBy::Dso);
+        press(&mut app, KeyCode::Enter);
+        let filter = app.query.filter.as_ref().unwrap().as_str().to_owned();
+        assert!(filter.starts_with("dso == "), "{filter}");
+        assert!(!app.rows.is_empty(), "a dso zoom keeps its own frames");
+    }
+
+    #[test]
+    fn esc_undoes_a_manual_filter_before_it_leaves_a_zoom() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'));
+        for c in "name == \"idle\"".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.rows.len(), 1);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.rows.len() > 1, "the manual filter is undone");
+        assert!(app.query.filter.is_none());
+        // Nothing left to undo: Esc quits.
+        assert!(press(&mut app, KeyCode::Esc));
+    }
+
+    #[test]
+    fn a_zoom_does_not_stack_the_same_filter() {
+        let mut app = app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.history.len(), 1);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.query.filter.is_none());
+    }
+
+    #[test]
+    fn a_fixed_filter_clears_the_error_message() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('('));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.message.is_some());
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.message.is_none());
+    }
+
+    #[test]
+    fn a_tiny_terminal_and_a_long_name_do_not_panic() {
+        let mut app = app();
+        app.rows[0].name = "x".repeat(300);
+        let _ = screen(&mut app, 3, 4);
+        let _ = screen(&mut app, 1, 1);
+        let _ = screen(&mut app, 0, 0);
+    }
+
+    #[test]
+    fn an_empty_profile_draws_and_navigates() {
+        let text = r#"{
+            "shared": {
+                "stackTable": {"length": 0, "prefixOffset": [], "frame": []},
+                "frameTable": {"length": 0, "func": []},
+                "funcTable": {"length": 0, "name": []},
+                "stringArray": []
+            },
+            "threads": []
+        }"#;
+        let path = std::env::temp_dir().join(format!(
+            "samply-tui-empty-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, text).unwrap();
+        let source = Source::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let symbols = symbols::attach(&source, samply_profile::SymbolMode::None).unwrap();
+        let mut app = App::new(path, source.profile().clone(), symbols);
+
+        assert!(app.rows.is_empty());
+        assert!(!press(&mut app, KeyCode::Char('j')));
+        assert_eq!(app.selected, 0);
+        assert!(!press(&mut app, KeyCode::Enter), "nothing to zoom");
+        let _ = screen(&mut app, 40, 8);
     }
 
     #[test]
