@@ -187,10 +187,22 @@ fn seconds_arg(seconds: samply_profile::HumanDuration) -> String {
 }
 
 /// Run the `samply` we built and wait for it.
-fn run_samply(_samply: &mut Command) -> Result<(), Error> {
-    // TODO: create the profile's directory, spawn with inherited stdio, wait,
-    // and report a non-zero exit as an error.
-    Err(Error::Unimplemented("running `samply record`"))
+///
+/// Its stdio is inherited, so the recorder's own progress and the recorded
+/// command's output go where the user would see them. A non-zero exit is
+/// reported, not turned into a missing profile error later.
+fn run_samply(samply: &mut Command) -> Result<(), Error> {
+    let program = samply.get_program().to_string_lossy().into_owned();
+    match samply.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(Error::Usage(format!(
+            "`{program} record` exited with {status}"
+        ))),
+        Err(source) => Err(Error::Io {
+            path: PathBuf::new(),
+            source: std::io::Error::new(source.kind(), format!("running `{program}`: {source}")),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +223,30 @@ mod tests {
         assert!(name.starts_with("1234-"), "{name}");
         assert!(name.ends_with(".jslb.gz"), "{name}");
         assert_ne!(one, other, "two recordings keep separate files");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_fails_is_an_error_that_says_so() {
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "exit 0"]);
+        assert!(run_samply(&mut ok).is_ok());
+
+        let mut bad = Command::new("sh");
+        bad.args(["-c", "exit 3"]);
+        let error = run_samply(&mut bad).unwrap_err();
+        assert!(error.to_string().contains("exited"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_recorder_names_the_program() {
+        let mut missing = Command::new("samply-no-such-program");
+        let error = run_samply(&mut missing).unwrap_err();
+        assert!(
+            error.to_string().contains("samply-no-such-program"),
+            "{error}"
+        );
     }
 
     #[test]
