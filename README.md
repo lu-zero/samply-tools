@@ -27,8 +27,8 @@ The readers and the row folding work end to end; the rest is still holes.
 | `rows` / `total` folding, grouping, sorting | done |
 | filters, folded stacks, diffs, call trees | done (engine and `samply-q` writers) |
 | `perf.data` import | not written |
-| `.syms.json` and symbol-server resolution | not written (`auto` uses the names the profile carries) |
-| the terminal interface | a first screen: browse, sort, filter, group (no zoom or annotate yet) |
+| `.syms.json` and symbol-server resolution | done (`auto` reads a sidecar; `--symbols server` asks a `samply load` server) |
+| the terminal interface | browse, sort, filter, group, zoom, caller tree (no flame graph or annotate yet) |
 
 Every hole returns `Error::Unimplemented` naming what is missing, so nothing
 produces a wrong number while it is absent: `samply-q tree p.jslb.gz` says what
@@ -47,6 +47,10 @@ $ samply-q fold run.jslb.gz > out.folded && inferno-flamegraph out.folded > flam
 $ samply-tui load run.jslb.gz
 $ samply-tui record -- ./app --bench
 ```
+
+The terminal browser: `j`/`k` move, `s` sorts, `a` groups, `t` toggles the
+caller tree, `/` filters, Enter zooms into the selected line, Esc pops one
+zoom (or quits at the top), `r` resets, `q` quits.
 
 `samply-q` exit codes: `0` ran, `1` `--fail-on-regression` found a row that
 grew past `--regression-threshold`, `2` a bad command line, an unreadable
@@ -122,9 +126,13 @@ $ samply-q fold --match 'thread == "worker"' run.jslb.gz > worker.folded
   81 ms) at ~14% more bytes, which gzip mostly takes back.
 - **Symbols** are never linked in: they come from a profile's
   `.syms.json` companion or from a running `samply load` server through
-  `POST /{token}/symbolicate/v5`. `wholesym` stays out of this tree. Until
-  those exist, `auto` keeps the names the profile already carries and reports
-  the coverage in `--verbose`.
+  `POST /{token}/symbolicate/v5`. `wholesym` stays out of this tree. `auto`
+  reads the profile's own names plus a sidecar if one is there, and never
+  starts a process; `--symbols server` starts `samply load --no-open`, reads
+  the token from its URL, and kills it when `Symbols` is dropped. Server
+  names only fill frames that are still placeholders, because module
+  matching by name and breakpad id is fuzzier than the sidecar's exact
+  `DebugId` match. `--verbose` reports the coverage.
 - **No live view**: samply serves a finished file. `attach` records one
   window and opens the file it wrote; it is not a live stream.
 - **`perf_event_paranoid`** must be ≤ 1 because samply samples the kernel
