@@ -1,0 +1,372 @@
+{
+ "meta": {
+  "interval": 0.25,
+  "categories": [
+   {
+    "name": "Other",
+    "color": "grey",
+    "subcategories": [
+     "Other"
+    ]
+   },
+   {
+    "name": "JIT app cache",
+    "color": "green",
+    "subcategories": [
+     "Other"
+    ]
+   },
+   {
+    "name": "User",
+    "color": "yellow",
+    "subcategories": [
+     "Other"
+    ]
+   },
+   {
+    "name": "Kernel",
+    "color": "orange",
+    "subcategories": [
+     "Other"
+    ]
+   }
+  ],
+  "preprocessedProfileVersion": 55,
+  "product": "prof-me on thalia (perf version 7.0)",
+  "symbolicated": false,
+  "sampleUnits": {
+   "eventDelay": "ms",
+   "threadCPUDelta": "\u00b5s",
+   "time": "ms"
+  }
+ },
+ "libs": [
+  {
+   "name": "ld-linux-aarch64.so.1",
+   "path": "/usr/lib64/ld-linux-aarch64.so.1",
+   "debugName": "ld-linux-aarch64.so.1",
+   "debugPath": "/usr/lib64/ld-linux-aarch64.so.1",
+   "breakpadId": "C15068C72CE8A14C2D910DDABC09618D0",
+   "codeId": "c76850c1e82c4ca12d910ddabc09618dbbf90dc8",
+   "arch": null
+  },
+  {
+   "name": "libc.so.6",
+   "path": "/usr/lib64/libc.so.6",
+   "debugName": "libc.so.6",
+   "debugPath": "/usr/lib64/libc.so.6",
+   "breakpadId": "DFEABB8A6A91089CB3799FC3833BBF260",
+   "codeId": "8abbeadf916a9c08b3799fc3833bbf26cfc0c195",
+   "arch": null
+  }
+ ],
+ "threads": [
+  {
+   "frameTable": {
+    "length": 0,
+    "address": [],
+    "inlineDepth": [],
+    "category": [],
+    "subcategory": [],
+    "func": [],
+    "nativeSymbol": [],
+    "innerWindowID": [],
+    "line": [],
+    "column": []
+   },
+   "funcTable": {
+    "length": 0,
+    "name": [],
+    "isJS": [],
+    "relevantForJS": [],
+    "resource": [],
+    "fileName": [],
+    "lineNumber": [],
+    "columnNumber": []
+   },
+   "name": "perf-exec",
+   "pid": "80609",
+   "processName": "perf-exec",
+   "samples": {
+    "length": 0,
+    "weightType": "samples",
+    "stack": [],
+    "timeDeltas": [],
+    "weight": [],
+    "threadCPUDelta": []
+   },
+   "stackTable": {
+    "length": 0,
+    "prefix": [],
+    "frame": []
+   },
+   "stringArray": [],
+   "tid": "80609"
+  },
+  {
+   "name": "prof-me",
+   "isMainThread": true,
+   "pid": "80609.1",
+   "processName": "prof-me",
+   "processType": "default",
+   "tid": "80609.1",
+   "stringArray": [
+    "0x21180",
+    "0x2117f",
+    "0xffffcea5f71515e3",
+    "0xffffcea5f891617f",
+    "0xffffcea5f8915558",
+    "0x1c7e0",
+    "0x21193",
+    "0x1cdc3",
+    "0x1b420"
+   ],
+   "funcTable": {
+    "length": 9,
+    "name": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8
+    ],
+    "isJS": [
+     false,
+     false,
+     false,
+     false,
+     false,
+     false,
+     false,
+     false,
+     false
+    ],
+    "relevantForJS": [
+     false,
+     false,
+     false,
+     false,
+     false,
+     false,
+     false,
+     false,
+     false
+    ],
+    "resource": [
+     0,
+     0,
+     -1,
+     -1,
+     -1,
+     0,
+     0,
+     0,
+     0
+    ],
+    "fileName": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ],
+    "lineNumber": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ],
+    "columnNumber": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ]
+   },
+   "frameTable": {
+    "length": 9,
+    "address": [
+     135552,
+     135551,
+     -1,
+     -1,
+     -1,
+     116704,
+     135571,
+     118211,
+     111648
+    ],
+    "inlineDepth": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "category": [
+     2,
+     2,
+     3,
+     3,
+     3,
+     2,
+     2,
+     2,
+     2
+    ],
+    "subcategory": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "func": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8
+    ],
+    "nativeSymbol": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ],
+    "innerWindowID": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "line": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ],
+    "column": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ]
+   },
+   "stackTable": {
+    "length": 9,
+    "prefix": [
+     null,
+     null,
+     1,
+     2,
+     3,
+     null,
+     null,
+     6,
+     7
+    ],
+    "frame": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "samples": {
+    "length": 6,
+    "stack": [
+     0,
+     4,
+     0,
+     5,
+     5,
+     8
+    ],
+    "timeDeltas": [
+     0.0,
+     0.00366,
+     0.00216,
+     0.00086,
+     0.00142,
+     0.01266
+    ],
+    "weight": [
+     1,
+     1,
+     1,
+     1,
+     1,
+     1
+    ],
+    "threadCPUDelta": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     4
+    ]
+   },
+   "markers": {},
+   "pausedRanges": [],
+   "resourceTable": {},
+   "nativeSymbols": {}
+  }
+ ]
+}

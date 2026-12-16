@@ -548,6 +548,55 @@ struct Thread {
     process: String,
 }
 
+/// One thread of a profile from before the shared tables, with its own copy of
+/// the tables and the libraries they index.
+struct LegacyThread {
+    thread: Value,
+    /// Where the thread was found, for naming a malformed field.
+    path: String,
+    /// The process name, for a `processes[].threads[]` profile.
+    process_name: Option<String>,
+    /// `threads[].libs`, or `processes[].libs` when the thread has none.
+    libs: Option<Value>,
+}
+
+/// The identity of a library, for merging the per-thread `libs` tables.
+///
+/// The same module appears under several threads; the first spelling wins so
+/// that one library keeps one index, as the shared table would have it.
+type LibKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// One thread's samples after remapping: stacks, weights when the source had
+/// any, and the weight type.
+type LegacySamples = (Vec<Value>, Option<Vec<Value>>, Option<String>);
+
+fn lib_key(lib: &Value) -> LibKey {
+    let field = |name: &str| lib.get(name).and_then(Value::as_str).map(str::to_owned);
+    (
+        field("name"),
+        field("debugName"),
+        field("breakpadId"),
+        field("codeId"),
+    )
+}
+
+/// Append `lib` to the merged table unless an equal library is already there,
+/// and return its index.
+fn push_lib(lib: &Value, libs: &mut Vec<Value>, keys: &mut Vec<LibKey>) -> usize {
+    let key = lib_key(lib);
+    if let Some(index) = keys.iter().position(|existing| *existing == key) {
+        return index;
+    }
+    keys.push(key);
+    libs.push(lib.clone());
+    libs.len() - 1
+}
+
 /// One sample: the thread it ran on, its innermost stack node, and its weight.
 #[derive(Debug, Clone)]
 pub(crate) struct Sample {
@@ -1108,7 +1157,7 @@ impl<'a> Reader<'a> {
                 })?;
                 parents.push(Some(parent));
             }
-            check_acyclic(&parents)?;
+            check_acyclic(&parents, "stackTable.prefix")?;
             parents
         } else if count == 0 {
             Vec::new()
@@ -1147,8 +1196,681 @@ impl<'a> Reader<'a> {
         Ok(stacks)
     }
 
+    /// The threads of a profile from before the shared tables.
+    ///
+    /// Top-level `threads[]` when there are any, otherwise the older
+    /// `processes[].threads[]`; a process's `libs` is inherited by its threads.
+    fn legacy_threads(&self) -> Result<Vec<LegacyThread>, Error> {
+        let mut threads = Vec::new();
+        if let Some(value) = self.get("threads") {
+            let value = self.resolve("threads", value)?;
+            let array = value
+                .as_array()
+                .ok_or_else(|| Error::Format("threads is not an array".to_owned()))?;
+            for (index, thread) in array.iter().enumerate() {
+                threads.push(LegacyThread {
+                    thread: thread.clone(),
+                    path: format!("threads[{index}]"),
+                    process_name: None,
+                    libs: thread.get("libs").cloned(),
+                });
+            }
+            if !threads.is_empty() {
+                return Ok(threads);
+            }
+        }
+
+        let Some(value) = self.get("processes") else {
+            return Ok(threads);
+        };
+        let value = self.resolve("processes", value)?;
+        let processes = value
+            .as_array()
+            .ok_or_else(|| Error::Format("processes is not an array".to_owned()))?;
+        for (process_index, process) in processes.iter().enumerate() {
+            let process_name = process
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let process_libs = process.get("libs").cloned();
+            let Some(value) = process.get("threads") else {
+                continue;
+            };
+            let array = value.as_array().ok_or_else(|| {
+                Error::Format(format!(
+                    "processes[{process_index}].threads is not an array"
+                ))
+            })?;
+            for (thread_index, thread) in array.iter().enumerate() {
+                threads.push(LegacyThread {
+                    thread: thread.clone(),
+                    path: format!("processes[{process_index}].threads[{thread_index}]"),
+                    process_name: process_name.clone(),
+                    libs: thread.get("libs").cloned().or_else(|| process_libs.clone()),
+                });
+            }
+        }
+        Ok(threads)
+    }
+
+    /// The per-thread tables of an old profile folded into one shared set.
+    ///
+    /// Firefox moved `stringArray`, `funcTable`, `frameTable`, `stackTable`
+    /// and `libs` from each thread into one shared table; this does the same
+    /// while reading, so the rest of the reader only ever sees the new layout.
+    /// Local indexes are remapped as each thread's rows are appended: a
+    /// function name is offset by the strings already copied, a frame's `func`
+    /// and `lib` by the functions and libraries, a stack's `frame` and parent
+    /// by the frames and stacks. Returns `None` when no thread carries tables,
+    /// so the caller keeps its original error for a profile that has neither.
+    fn flatten_thread_tables(&self) -> Result<Option<Value>, Error> {
+        let legacy = self.legacy_threads()?;
+        let has_tables = legacy.iter().any(|thread| {
+            ["stackTable", "frameTable", "funcTable", "stringArray"]
+                .iter()
+                .any(|table| thread.thread.get(*table).is_some())
+        });
+        if !has_tables {
+            return Ok(None);
+        }
+
+        let mut strings: Vec<Value> = Vec::new();
+        let mut func_names: Vec<Value> = Vec::new();
+        let mut frame_func: Vec<Value> = Vec::new();
+        let mut frame_lib: Vec<Value> = Vec::new();
+        let mut frame_category: Vec<Value> = Vec::new();
+        let mut frame_address: Vec<Value> = Vec::new();
+        let mut frame_flags: Vec<Value> = Vec::new();
+        let mut stack_frame: Vec<Value> = Vec::new();
+        let mut stack_prefix: Vec<Value> = Vec::new();
+        let mut libs: Vec<Value> = Vec::new();
+        let mut lib_keys: Vec<LibKey> = Vec::new();
+
+        // A top-level table comes first, so an equal thread-local library
+        // resolves to it: the shared spelling wins.
+        if let Some(value) = self.get("libs") {
+            let value = self.resolve("libs", value)?;
+            let array = value
+                .as_array()
+                .ok_or_else(|| Error::Format("libs is not an array".to_owned()))?;
+            for lib in array {
+                push_lib(lib, &mut libs, &mut lib_keys);
+            }
+        }
+
+        let mut out_threads = Vec::with_capacity(legacy.len());
+        for LegacyThread {
+            thread,
+            path,
+            process_name,
+            libs: thread_libs,
+        } in legacy
+        {
+            let local_libs = match &thread_libs {
+                Some(value) => {
+                    let value = self.resolve(&format!("{path}.libs"), value)?;
+                    let array = value
+                        .as_array()
+                        .ok_or_else(|| Error::Format(format!("{path}.libs is not an array")))?;
+                    let mut map = Vec::with_capacity(array.len());
+                    for lib in array {
+                        map.push(push_lib(lib, &mut libs, &mut lib_keys));
+                    }
+                    Some(map)
+                }
+                None => None,
+            };
+
+            let string_base = strings.len();
+            let local_strings = match thread.get("stringArray") {
+                Some(value) => {
+                    let value = self.resolve(&format!("{path}.stringArray"), value)?;
+                    value
+                        .as_array()
+                        .ok_or_else(|| {
+                            Error::Format(format!("{path}.stringArray is not an array"))
+                        })?
+                        .clone()
+                }
+                None => Vec::new(),
+            };
+            strings.extend(local_strings.iter().cloned());
+
+            let func_table = thread.get("funcTable");
+            let func_declared = func_table
+                .and_then(|table| table.get("length"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let local_func_names = match func_table.and_then(|table| table.get("name")) {
+                Some(value) => self.ints(value, &format!("{path}.funcTable.name"))?,
+                None => Vec::new(),
+            };
+            let local_frame_funcs = match thread.get("frameTable").and_then(|t| t.get("func")) {
+                Some(value) => self.ints(value, &format!("{path}.frameTable.func"))?,
+                None => Vec::new(),
+            };
+            // As in `funcs`: a declared length is only a claim, so the name
+            // column (or what the frames refer to) decides how many rows to
+            // make, and the claim is checked against that.
+            let local_func_count = if !local_func_names.is_empty() {
+                let count = local_func_names.len();
+                if let Some(declared) = func_declared
+                    && declared != count
+                {
+                    return Err(Error::Format(format!(
+                        "{path}.funcTable.name has {count} entries, but funcTable.length is {declared}"
+                    )));
+                }
+                count
+            } else {
+                let mut count = 0usize;
+                for (index, func) in local_frame_funcs.iter().enumerate() {
+                    let Some(func) = func.filter(|func| *func >= 0) else {
+                        continue;
+                    };
+                    let func = usize::try_from(func).map_err(|_| {
+                        Error::Format(format!(
+                            "{path}.frameTable.func[{index}] = {func} does not fit in an index"
+                        ))
+                    })?;
+                    count = count.max(func + 1);
+                }
+                if let Some(declared) = func_declared
+                    && declared < count
+                {
+                    return Err(Error::Format(format!(
+                        "{path}.funcTable.length is {declared}, but frameTable.func refers to function {}",
+                        count - 1
+                    )));
+                }
+                count
+            };
+
+            let func_base = func_names.len();
+            for index in 0..local_func_count {
+                let name = local_func_names.get(index).copied().flatten();
+                let name = match name {
+                    Some(name) if name >= 0 => {
+                        let name = usize::try_from(name).map_err(|_| {
+                            Error::Format(format!(
+                                "{path}.funcTable.name[{index}] = {name} does not fit in an index"
+                            ))
+                        })?;
+                        if name >= local_strings.len() {
+                            return Err(Error::Format(format!(
+                                "{path}.funcTable.name[{index}] = {name} is past stringArray"
+                            )));
+                        }
+                        Value::from((string_base + name) as u64)
+                    }
+                    _ => Value::Null,
+                };
+                func_names.push(name);
+            }
+
+            let frame_table = thread.get("frameTable");
+            let frame_declared = frame_table
+                .and_then(|table| table.get("length"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let column = |name: &str| -> Result<Option<Vec<Option<i64>>>, Error> {
+                match frame_table.and_then(|table| table.get(name)) {
+                    Some(value) => Ok(Some(
+                        self.ints(value, &format!("{path}.frameTable.{name}"))?,
+                    )),
+                    None => Ok(None),
+                }
+            };
+            let local_frame_libs = column("lib")?;
+            let local_frame_categories = column("category")?;
+            let local_frame_addresses = column("address")?;
+            let local_frame_flags = column("flags")?;
+            let local_frame_count = match frame_declared {
+                Some(declared) => {
+                    if local_frame_funcs.len() != declared {
+                        return Err(Error::Format(format!(
+                            "{path}.frameTable.func has {} entries, but frameTable.length is {declared}",
+                            local_frame_funcs.len()
+                        )));
+                    }
+                    declared
+                }
+                None => local_frame_funcs.len(),
+            };
+            for (name, column) in [
+                ("lib", &local_frame_libs),
+                ("category", &local_frame_categories),
+                ("address", &local_frame_addresses),
+                ("flags", &local_frame_flags),
+            ] {
+                if let Some(column) = column
+                    && column.len() != local_frame_count
+                {
+                    return Err(Error::Format(format!(
+                        "{path}.frameTable.{name} has {} entries, but frameTable.length is {local_frame_count}",
+                        column.len()
+                    )));
+                }
+            }
+
+            let frame_base = frame_func.len();
+            for index in 0..local_frame_count {
+                let func = local_frame_funcs[index];
+                let func = match func {
+                    Some(func) if func >= 0 => {
+                        let func = usize::try_from(func).map_err(|_| {
+                            Error::Format(format!(
+                                "{path}.frameTable.func[{index}] = {func} does not fit in an index"
+                            ))
+                        })?;
+                        if func >= local_func_count {
+                            return Err(Error::Format(format!(
+                                "{path}.frameTable.func[{index}] = {func} is past funcTable"
+                            )));
+                        }
+                        Value::from((func_base + func) as u64)
+                    }
+                    _ => Value::Null,
+                };
+                frame_func.push(func);
+
+                let flags = local_frame_flags
+                    .as_ref()
+                    .and_then(|column| column[index])
+                    .unwrap_or(LEGACY_FRAME_FLAGS as i64);
+                // An out-of-range flags value is left for `frames` to reject;
+                // here only its hasAddress bit decides whether `lib` is read.
+                let has_address = flags >= 0 && flags & i64::from(FLAG_HAS_ADDRESS) != 0;
+                let lib = if has_address {
+                    match local_frame_libs.as_ref().and_then(|column| column[index]) {
+                        Some(lib) if lib >= 0 => {
+                            let lib = usize::try_from(lib).map_err(|_| {
+                                Error::Format(format!(
+                                    "{path}.frameTable.lib[{index}] = {lib} does not fit in an index"
+                                ))
+                            })?;
+                            let global = match &local_libs {
+                                Some(map) => {
+                                    let Some(global) = map.get(lib) else {
+                                        return Err(Error::Format(format!(
+                                            "{path}.frameTable.lib[{index}] = {lib} is past libs"
+                                        )));
+                                    };
+                                    *global
+                                }
+                                None => {
+                                    if lib >= libs.len() {
+                                        return Err(Error::Format(format!(
+                                            "{path}.frameTable.lib[{index}] = {lib} is past libs"
+                                        )));
+                                    }
+                                    lib
+                                }
+                            };
+                            Value::from(global as u64)
+                        }
+                        _ => Value::Null,
+                    }
+                } else {
+                    Value::Null
+                };
+                frame_lib.push(lib);
+                frame_category.push(
+                    local_frame_categories
+                        .as_ref()
+                        .and_then(|column| column[index])
+                        .map(Value::from)
+                        .unwrap_or(Value::Null),
+                );
+                frame_address.push(
+                    local_frame_addresses
+                        .as_ref()
+                        .and_then(|column| column[index])
+                        .map(Value::from)
+                        .unwrap_or(Value::Null),
+                );
+                frame_flags.push(Value::from(flags));
+            }
+
+            let stack_table = thread.get("stackTable");
+            let stack_declared = stack_table
+                .and_then(|table| table.get("length"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let local_stack_frames = match stack_table.and_then(|table| table.get("frame")) {
+                Some(value) => self.ints(value, &format!("{path}.stackTable.frame"))?,
+                None => Vec::new(),
+            };
+            let local_offsets = match stack_table.and_then(|table| table.get("prefixOffset")) {
+                Some(value) => Some(self.ints(value, &format!("{path}.stackTable.prefixOffset"))?),
+                None => None,
+            };
+            let local_prefixes = match (
+                local_offsets.is_some(),
+                stack_table.and_then(|t| t.get("prefix")),
+            ) {
+                (false, Some(value)) => {
+                    Some(self.ints(value, &format!("{path}.stackTable.prefix"))?)
+                }
+                _ => None,
+            };
+            let local_stack_count = match stack_declared {
+                Some(declared) => {
+                    if local_stack_frames.len() != declared {
+                        return Err(Error::Format(format!(
+                            "{path}.stackTable.frame has {} entries, but stackTable.length is {declared}",
+                            local_stack_frames.len()
+                        )));
+                    }
+                    declared
+                }
+                None => local_stack_frames.len(),
+            };
+            for (name, column) in [
+                ("prefixOffset", &local_offsets),
+                ("prefix", &local_prefixes),
+            ] {
+                if let Some(column) = column
+                    && column.len() != local_stack_count
+                {
+                    return Err(Error::Format(format!(
+                        "{path}.stackTable.{name} has {} entries, but stackTable.length is {local_stack_count}",
+                        column.len()
+                    )));
+                }
+            }
+            let parents: Vec<Option<u32>> = if let Some(offsets) = local_offsets {
+                let mut parents = Vec::with_capacity(local_stack_count);
+                for (index, offset) in offsets.into_iter().enumerate() {
+                    let offset = offset.ok_or_else(|| {
+                        Error::Format(format!("{path}.stackTable.prefixOffset[{index}] is null"))
+                    })?;
+                    if offset < 0 {
+                        return Err(Error::Format(format!(
+                            "{path}.stackTable.prefixOffset[{index}] = {offset} is negative"
+                        )));
+                    }
+                    let offset = offset as usize;
+                    if offset == 0 {
+                        parents.push(None);
+                    } else {
+                        let parent = index.checked_sub(offset).ok_or_else(|| {
+                            Error::Format(format!(
+                                "{path}.stackTable.prefixOffset[{index}] = {offset} points before the start"
+                            ))
+                        })?;
+                        parents.push(Some(parent as u32));
+                    }
+                }
+                parents
+            } else if let Some(prefixes) = local_prefixes {
+                let mut parents = Vec::with_capacity(local_stack_count);
+                for (index, prefix) in prefixes.into_iter().enumerate() {
+                    let Some(prefix) = prefix else {
+                        parents.push(None);
+                        continue;
+                    };
+                    if prefix < 0 {
+                        return Err(Error::Format(format!(
+                            "{path}.stackTable.prefix[{index}] = {prefix} is negative"
+                        )));
+                    }
+                    let prefix = usize::try_from(prefix).map_err(|_| {
+                        Error::Format(format!(
+                            "{path}.stackTable.prefix[{index}] = {prefix} does not fit in an index"
+                        ))
+                    })?;
+                    if prefix >= local_stack_count {
+                        return Err(Error::Format(format!(
+                            "{path}.stackTable.prefix[{index}] = {prefix} is past the stack table"
+                        )));
+                    }
+                    parents.push(Some(prefix as u32));
+                }
+                check_acyclic(&parents, &format!("{path}.stackTable.prefix"))?;
+                parents
+            } else if local_stack_count == 0 {
+                Vec::new()
+            } else {
+                return Err(Error::Format(format!(
+                    "{path}.stackTable.prefixOffset is missing (and so is stackTable.prefix)"
+                )));
+            };
+
+            let stack_base = stack_frame.len();
+            for index in 0..local_stack_count {
+                let frame = match local_stack_frames[index] {
+                    Some(frame) if frame >= 0 => {
+                        let frame = usize::try_from(frame).map_err(|_| {
+                            Error::Format(format!(
+                                "{path}.stackTable.frame[{index}] = {frame} does not fit in an index"
+                            ))
+                        })?;
+                        if frame >= local_frame_count {
+                            return Err(Error::Format(format!(
+                                "{path}.stackTable.frame[{index}] = {frame} is past frameTable"
+                            )));
+                        }
+                        Value::from((frame_base + frame) as u64)
+                    }
+                    Some(frame) => {
+                        return Err(Error::Format(format!(
+                            "{path}.stackTable.frame[{index}] = {frame} is negative"
+                        )));
+                    }
+                    None => {
+                        return Err(Error::Format(format!(
+                            "{path}.stackTable.frame[{index}] is null"
+                        )));
+                    }
+                };
+                stack_frame.push(frame);
+                stack_prefix.push(match parents[index] {
+                    Some(parent) => Value::from((stack_base + parent as usize) as u64),
+                    None => Value::Null,
+                });
+            }
+
+            let samples = thread
+                .get("samples")
+                .ok_or_else(|| Error::Format(format!("{path}.samples is missing")))?;
+            let (sample_stacks, sample_weights, weight_type) =
+                self.legacy_samples(samples, &path, local_stack_count, stack_base)?;
+            let mut samples = serde_json::Map::new();
+            samples.insert("stack".to_owned(), Value::Array(sample_stacks));
+            if let Some(weights) = sample_weights {
+                samples.insert("weight".to_owned(), Value::Array(weights));
+            }
+            if let Some(weight_type) = weight_type {
+                samples.insert("weightType".to_owned(), Value::String(weight_type));
+            }
+            let mut out = serde_json::Map::new();
+            for field in ["name", "tid"] {
+                if let Some(value) = thread.get(field) {
+                    out.insert(field.to_owned(), value.clone());
+                }
+            }
+            let process = thread
+                .get("processName")
+                .and_then(Value::as_str)
+                .filter(|process| !process.is_empty())
+                .map(str::to_owned)
+                .or(process_name);
+            if let Some(process) = process {
+                out.insert("processName".to_owned(), Value::String(process));
+            }
+            out.insert("samples".to_owned(), Value::Object(samples));
+            out_threads.push(Value::Object(out));
+        }
+
+        let mut shared = serde_json::Map::new();
+        shared.insert("stringArray".to_owned(), Value::Array(strings));
+        shared.insert(
+            "funcTable".to_owned(),
+            serde_json::json!({"length": func_names.len(), "name": func_names}),
+        );
+        shared.insert(
+            "frameTable".to_owned(),
+            serde_json::json!({
+                "length": frame_func.len(),
+                "func": frame_func,
+                "lib": frame_lib,
+                "category": frame_category,
+                "address": frame_address,
+                "flags": frame_flags,
+            }),
+        );
+        shared.insert(
+            "stackTable".to_owned(),
+            serde_json::json!({
+                "length": stack_frame.len(),
+                "frame": stack_frame,
+                "prefix": stack_prefix,
+            }),
+        );
+
+        let mut root = serde_json::Map::new();
+        if let Some(meta) = self.get("meta") {
+            root.insert("meta".to_owned(), meta.clone());
+        }
+        root.insert("shared".to_owned(), Value::Object(shared));
+        if !libs.is_empty() || self.get("libs").is_some() {
+            root.insert("libs".to_owned(), Value::Array(libs));
+        }
+        root.insert("threads".to_owned(), Value::Array(out_threads));
+        Ok(Some(Value::Object(root)))
+    }
+
+    /// One thread's samples, with stack indexes already remapped.
+    ///
+    /// A sample is a stack index and a weight; the old formats spell them as
+    /// columns of an object or as an array of sample objects (or bare stack
+    /// indexes). Returns the remapped stacks, the weights when the source had
+    /// any, and the weight type.
+    fn legacy_samples(
+        &self,
+        samples: &Value,
+        path: &str,
+        stack_count: usize,
+        stack_base: usize,
+    ) -> Result<LegacySamples, Error> {
+        let remap = |stack: Option<i64>, position: &str| -> Result<Value, Error> {
+            match stack {
+                None => Ok(Value::Null),
+                Some(stack) if stack < 0 => Ok(Value::Null),
+                Some(stack) => {
+                    let stack = usize::try_from(stack).map_err(|_| {
+                        Error::Format(format!("{position} = {stack} does not fit in an index"))
+                    })?;
+                    if stack >= stack_count {
+                        return Err(Error::Format(format!(
+                            "{position} = {stack} is past stackTable"
+                        )));
+                    }
+                    Ok(Value::from((stack_base + stack) as u64))
+                }
+            }
+        };
+
+        let mut stacks = Vec::new();
+        let mut weights = Vec::new();
+        let mut any_weight = false;
+        let mut all_weight = true;
+        let mut weight_type = None;
+        match samples {
+            Value::Object(object) => {
+                let value = object
+                    .get("stack")
+                    .ok_or_else(|| Error::Format(format!("{path}.samples.stack is missing")))?;
+                let stack_column = self.ints(value, &format!("{path}.samples.stack"))?;
+                let weight_column = match object.get("weight") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(self.numbers(value, &format!("{path}.samples.weight"))?),
+                };
+                if let Some(weight) = &weight_column
+                    && weight.len() != stack_column.len()
+                {
+                    return Err(Error::Format(format!(
+                        "{path}.samples.weight has {} entries but stack has {}",
+                        weight.len(),
+                        stack_column.len()
+                    )));
+                }
+                weight_type = object
+                    .get("weightType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                for (position, stack) in stack_column.into_iter().enumerate() {
+                    stacks.push(remap(stack, &format!("{path}.samples.stack[{position}]"))?);
+                    weights.push(
+                        weight_column
+                            .as_ref()
+                            .map(|weight| Value::from(weight[position]))
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                any_weight = weight_column.is_some();
+                all_weight = weight_column.is_some();
+            }
+            Value::Array(array) => {
+                for (position, sample) in array.iter().enumerate() {
+                    let sample_path = format!("{path}.samples[{position}]");
+                    let (stack, weight) = match sample {
+                        Value::Object(object) => {
+                            let stack = object.get("stack").ok_or_else(|| {
+                                Error::Format(format!("{sample_path}.stack is missing"))
+                            })?;
+                            let stack = stack.as_i64().ok_or_else(|| {
+                                Error::Format(format!("{sample_path}.stack is not an integer"))
+                            })?;
+                            let weight = match object.get("weight") {
+                                None | Some(Value::Null) => None,
+                                Some(value) => Some(value.as_f64().ok_or_else(|| {
+                                    Error::Format(format!("{sample_path}.weight is not a number"))
+                                })?),
+                            };
+                            (Some(stack), weight)
+                        }
+                        Value::Number(number) => (number.as_i64(), None),
+                        _ => {
+                            return Err(Error::Format(format!("{sample_path} is not a sample")));
+                        }
+                    };
+                    any_weight |= weight.is_some();
+                    all_weight &= weight.is_some();
+                    stacks.push(remap(stack, &sample_path)?);
+                    weights.push(weight.map(Value::from).unwrap_or(Value::Null));
+                }
+            }
+            _ => {
+                return Err(Error::Format(format!(
+                    "{path}.samples is not an object or an array"
+                )));
+            }
+        }
+        // A weight column with holes would be read as "one" per hole, which
+        // is a guess; a source that weights only some samples is refused.
+        let weights = if any_weight && !all_weight {
+            return Err(Error::Format(format!(
+                "{path}.samples has weights for only some entries"
+            )));
+        } else if any_weight {
+            Some(weights)
+        } else {
+            None
+        };
+        Ok((stacks, weights, weight_type))
+    }
+
     /// Turn the document into the tables a query walks.
-    fn profile(self) -> Result<Profile, Error> {
+    fn profile(mut self) -> Result<Profile, Error> {
+        // Before the shared tables, every thread carried its own; fold them
+        // into the shared shape so there is one reader below.
+        if self.get("shared.stackTable").is_none()
+            && let Some(root) = self.flatten_thread_tables()?
+        {
+            self.root = root;
+        }
         let interval_ms = self.interval_ms()?;
         let interval = match interval_ms {
             Some(ms) => Duration::try_from_secs_f64(ms / 1000.0)
@@ -1416,7 +2138,7 @@ fn resolve_index(
 ///
 /// The stack table is a forest; a parent chain that comes back on itself is
 /// malformed, and walking it would never end.
-fn check_acyclic(parents: &[Option<u32>]) -> Result<(), Error> {
+fn check_acyclic(parents: &[Option<u32>], column: &str) -> Result<(), Error> {
     let mut state = vec![0u8; parents.len()];
     let mut path = Vec::new();
     for start in 0..parents.len() {
@@ -1434,7 +2156,7 @@ fn check_acyclic(parents: &[Option<u32>]) -> Result<(), Error> {
                 }
                 1 => {
                     return Err(Error::Format(format!(
-                        "stackTable.prefix has a cycle through stack {node}"
+                        "{column} has a cycle through stack {node}"
                     )));
                 }
                 _ => break,
@@ -1452,9 +2174,15 @@ mod tests {
     use std::str::FromStr as _;
 
     use super::*;
+    use crate::Symbols;
+    use crate::query::{self, Query};
 
     const OUT_JSON: &[u8] = include_bytes!("../tests/fixtures/out.json");
     const OUT_JSLB: &[u8] = include_bytes!("../tests/fixtures/out.jslb");
+    // A real samply 0.13.1 profile (processed profile v55), cut down to two
+    // threads and six samples, and the same tree written in the shared layout.
+    const V55_THREAD_TABLES: &[u8] = include_bytes!("../tests/fixtures/v55-thread-tables.json");
+    const V55_EQUIVALENT_V75: &[u8] = include_bytes!("../tests/fixtures/v55-equivalent-v75.json");
 
     fn read(text: &str) -> Result<Profile, Error> {
         read_profile(text.as_bytes())
@@ -1927,5 +2655,235 @@ mod tests {
         let profile = read_profile(&bytes).unwrap();
         assert_eq!(profile.frame_dso(0), "libc.so.6");
         assert_eq!(profile.frame_category(0), "Other");
+    }
+
+    #[test]
+    fn per_thread_tables_fold_to_the_shared_layout() {
+        let old = read_profile(V55_THREAD_TABLES).unwrap();
+        let new = read_profile(V55_EQUIVALENT_V75).unwrap();
+        assert_eq!(old.unit(), new.unit());
+        assert_eq!(old.interval(), new.interval());
+        assert_eq!(old.total_weight(), new.total_weight());
+        assert_eq!(old.sample_count(), new.sample_count());
+        assert_eq!(old.thread_count(), new.thread_count());
+        assert_eq!(old.frame_count(), new.frame_count());
+        assert_eq!(old.stack_count(), new.stack_count());
+        for (old, new) in old.samples().iter().zip(new.samples()) {
+            assert_eq!(old.thread, new.thread);
+            assert_eq!(old.stack, new.stack);
+            assert_eq!(old.weight, new.weight);
+        }
+        for stack in 0..old.stack_count() as u32 {
+            assert_eq!(old.stack_parent(stack), new.stack_parent(stack));
+            assert_eq!(old.stack_frame(stack), new.stack_frame(stack));
+        }
+        for frame in 0..old.frame_count() as u32 {
+            assert_eq!(old.frame_name(frame), new.frame_name(frame));
+            assert_eq!(old.frame_dso(frame), new.frame_dso(frame));
+            assert_eq!(old.frame_category(frame), new.frame_category(frame));
+        }
+        let symbols = Symbols::default();
+        let query = Query::default();
+        assert_eq!(
+            query::rows(&old, &symbols, &query).unwrap(),
+            query::rows(&new, &symbols, &query).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_thread_local_index_past_its_table_is_a_format_error() {
+        // A stack frame past the thread's frameTable.
+        let error = read(
+            r#"{
+                "threads": [{
+                    "name": "t",
+                    "stringArray": ["main"],
+                    "funcTable": {"length": 1, "name": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "stackTable": {"length": 1, "prefix": [null], "frame": [4]},
+                    "samples": {"stack": [0], "weight": [1]}
+                }]
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("threads[0].stackTable.frame")),
+            "{error}"
+        );
+        // A function name past the thread's stringArray.
+        let error = read(
+            r#"{
+                "threads": [{
+                    "name": "t",
+                    "stringArray": ["main"],
+                    "funcTable": {"length": 1, "name": [4]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "stackTable": {"length": 1, "prefix": [null], "frame": [0]},
+                    "samples": {"stack": [0], "weight": [1]}
+                }]
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("threads[0].funcTable.name")),
+            "{error}"
+        );
+        // A sample stack past the thread's stackTable.
+        let error = read(
+            r#"{
+                "threads": [{
+                    "name": "t",
+                    "stringArray": ["main"],
+                    "funcTable": {"length": 1, "name": [0]},
+                    "frameTable": {"length": 1, "func": [0]},
+                    "stackTable": {"length": 1, "prefix": [null], "frame": [0]},
+                    "samples": {"stack": [4], "weight": [1]}
+                }]
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Format(message) if message.contains("threads[0].samples.stack")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_thread_local_prefix_chain_reads_null_as_root() {
+        let profile = read(
+            r#"{
+                "threads": [{
+                    "name": "t",
+                    "stringArray": ["main", "work", "idle"],
+                    "funcTable": {"length": 3, "name": [0, 1, 2]},
+                    "frameTable": {"length": 3, "func": [0, 1, 2]},
+                    "stackTable": {"length": 3, "prefix": [null, 0, 1], "frame": [0, 1, 2]},
+                    "samples": {"stack": [2], "weight": [1]}
+                }]
+            }"#,
+        )
+        .unwrap();
+        // `null` is the root and `0` is a parent, not a root.
+        assert_eq!(profile.stack_parent(0), None);
+        assert_eq!(profile.stack_parent(1), Some(0));
+        assert_eq!(profile.stack_parent(2), Some(1));
+    }
+
+    #[test]
+    fn the_old_and_new_spellings_of_a_tree_agree() {
+        let old = read(
+            r#"{
+                "threads": [{
+                    "name": "t",
+                    "stringArray": ["main", "work", "idle"],
+                    "funcTable": {"length": 3, "name": [0, 1, 2]},
+                    "frameTable": {"length": 3, "func": [0, 1, 2]},
+                    "stackTable": {"length": 3, "prefix": [null, 0, 1], "frame": [0, 1, 2]},
+                    "samples": {"stack": [2], "weight": [1]}
+                }]
+            }"#,
+        )
+        .unwrap();
+        let new = read(
+            r#"{
+                "shared": {
+                    "stringArray": ["main", "work", "idle"],
+                    "funcTable": {"length": 3, "name": [0, 1, 2]},
+                    "frameTable": {"length": 3, "func": [0, 1, 2]},
+                    "stackTable": {"length": 3, "prefixOffset": [0, 1, 1], "frame": [0, 1, 2]}
+                },
+                "threads": [{"name": "t", "samples": {"stack": [2], "weight": [1]}}]
+            }"#,
+        )
+        .unwrap();
+        for stack in 0..3 {
+            assert_eq!(old.stack_parent(stack), new.stack_parent(stack));
+            assert_eq!(old.stack_frame(stack), new.stack_frame(stack));
+        }
+        assert_eq!(old.total_weight(), new.total_weight());
+        assert_eq!(old.unit(), new.unit());
+    }
+
+    #[test]
+    fn thread_local_libs_are_merged_and_deduped() {
+        let profile = read(
+            r#"{
+                "threads": [
+                    {
+                        "name": "a",
+                        "libs": [{"name": "libc.so.6"}, {"name": "liba.so"}],
+                        "stringArray": ["one", "two"],
+                        "funcTable": {"length": 2, "name": [0, 1]},
+                        "frameTable": {"length": 2, "flags": [2, 2], "func": [0, 1], "lib": [0, 1]},
+                        "stackTable": {"length": 2, "prefix": [null, null], "frame": [0, 1]},
+                        "samples": {"stack": [0], "weight": [1]}
+                    },
+                    {
+                        "name": "b",
+                        "libs": [{"name": "libc.so.6"}, {"name": "libb.so"}],
+                        "stringArray": ["three"],
+                        "funcTable": {"length": 1, "name": [0]},
+                        "frameTable": {"length": 1, "flags": [2], "func": [0], "lib": [0]},
+                        "stackTable": {"length": 1, "prefix": [null], "frame": [0]},
+                        "samples": {"stack": [0], "weight": [1]}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        // libc appears under both threads but keeps the first index.
+        assert_eq!(profile.lib_count(), 3);
+        assert_eq!(profile.frame_dso(0), "libc.so.6");
+        assert_eq!(profile.frame_dso(1), "liba.so");
+        assert_eq!(profile.frame_dso(2), "libc.so.6");
+        // The second thread's stack 0 is the first thread's stack 2.
+        assert_eq!(profile.samples()[1].stack, Some(2));
+    }
+
+    #[test]
+    fn process_thread_tables_and_libs_are_read() {
+        let profile = read(
+            r#"{
+                "processes": [{
+                    "name": "proc",
+                    "libs": [{"name": "libc.so.6"}],
+                    "threads": [{
+                        "tid": "7",
+                        "stringArray": ["main"],
+                        "funcTable": {"length": 1, "name": [0]},
+                        "frameTable": {"length": 1, "flags": [2], "func": [0], "lib": [0]},
+                        "stackTable": {"length": 1, "prefix": [null], "frame": [0]},
+                        "samples": {"stack": [0], "weight": [1]}
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(profile.thread_count(), 1);
+        assert_eq!(profile.thread_process(0), "proc");
+        assert_eq!(profile.frame_dso(0), "libc.so.6");
+        assert_eq!(profile.sample_count(), 1);
+    }
+
+    #[test]
+    fn the_oldest_samples_array_is_read() {
+        let profile = read(
+            r#"{
+                "threads": [{
+                    "name": "t",
+                    "stringArray": ["main", "work"],
+                    "funcTable": {"length": 2, "name": [0, 1]},
+                    "frameTable": {"length": 2, "func": [0, 1]},
+                    "stackTable": {"length": 2, "prefix": [null, 0], "frame": [0, 1]},
+                    "samples": [{"stack": 0, "weight": 2}, {"stack": 1, "weight": 3}]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(profile.sample_count(), 2);
+        assert_eq!(profile.samples()[0].stack, Some(0));
+        assert_eq!(profile.samples()[0].weight, Weight::new(2.0));
+        assert_eq!(profile.samples()[1].stack, Some(1));
+        assert_eq!(profile.samples()[1].weight, Weight::new(3.0));
     }
 }
