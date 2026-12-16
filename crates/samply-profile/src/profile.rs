@@ -247,6 +247,14 @@ impl Profile {
             .filter(|id| !id.is_nil())
     }
 
+    /// The debug name of `lib`, which a symbol server matches a module by.
+    ///
+    /// The profile's `libs[].debugName`, never its path: a server keys its
+    /// symbol files by the debug name, and a path would not name a module.
+    pub(crate) fn lib_debug_name(&self, lib: u32) -> Option<&str> {
+        self.libs.get(lib as usize)?.debug_name.as_deref()
+    }
+
     /// How many entries `libs` holds.
     pub(crate) fn lib_count(&self) -> usize {
         self.libs.len()
@@ -481,7 +489,6 @@ struct Frame {
 struct Lib {
     name: Option<String>,
     /// Kept for the symbol server, which matches a module by its debug name.
-    #[allow(dead_code)]
     debug_name: Option<String>,
     breakpad_id: Option<String>,
     /// Kept for the symbol server, which confirms a module by its code id.

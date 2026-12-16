@@ -16,6 +16,7 @@
 pub mod cli;
 pub mod profile;
 pub mod query;
+mod symbol_server;
 pub mod symbols;
 
 pub use cli::{HumanDuration, Percent, completion_shell};

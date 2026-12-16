@@ -9,6 +9,7 @@ use serde_json::Value;
 use winnow_args::ValueEnum;
 
 use crate::profile::{Error, Profile, Source};
+use crate::symbol_server::Server;
 
 /// Where function names come from.
 ///
@@ -24,7 +25,8 @@ pub enum SymbolMode {
     Auto,
     /// Only the `.syms.json` samply writes beside a presymbolicated profile.
     Sidecar,
-    /// Ask a running `samply load` through `POST /{token}/symbolicate/v5`.
+    /// Ask a `samply load` server (started for the profile) through
+    /// `POST /{token}/symbolicate/v5`.
     Server,
     /// Never resolve: a frame without a name stays `[unknown]`.
     None,
@@ -52,16 +54,22 @@ impl Coverage {
 
 /// The names a profile's frames resolve to.
 ///
-/// The profile's own tables are the base; a `.syms.json` can override some
-/// frames through [`Symbols::name`]. The map is per frame, and only frames a
-/// sidecar may safely override are in it: an inlined frame shares its library
-/// and address with the frame around it, so a per-frame override would be
-/// silently wrong there.
+/// The profile's own tables are the base; a `.syms.json` or a symbol server
+/// can override some frames through [`Symbols::name`]. The map is per frame,
+/// and only frames such a source may safely override are in it: an inlined
+/// frame shares its library and address with the frame around it, so a
+/// per-frame override would be silently wrong there.
+///
+/// In `server` mode this owns the `samply load` child that answered: dropping
+/// the `Symbols` kills and reaps it, so a query must keep it alive for as long
+/// as it reads names.
 #[derive(Debug, Default)]
 pub struct Symbols {
     coverage: Coverage,
     external: HashMap<u32, Box<str>>,
     warning: Option<String>,
+    /// The symbol server child, when `server` mode started one.
+    server: Option<Server>,
 }
 
 impl Symbols {
@@ -109,8 +117,9 @@ impl Symbols {
 /// presymbolicated one carries all of them, so those are a source in their
 /// own right: `auto` uses them and only expects more when a `.syms.json`
 /// companion sits beside the file. `none` reports no coverage at all because
-/// nothing was asked. The symbol server is the next piece of work, and it
-/// fails loudly rather than let a half-named profile look complete.
+/// nothing was asked. `server` also starts `samply load` and asks it for the
+/// frames still unresolved after the profile and the sidecar; a server that
+/// cannot start or answer is an error rather than a half-named profile.
 pub fn attach(source: &Source, mode: SymbolMode) -> Result<Symbols, Error> {
     let profile = source.profile();
     match mode {
@@ -122,27 +131,8 @@ pub fn attach(source: &Source, mode: SymbolMode) -> Result<Symbols, Error> {
             if profile.symbolicated() {
                 return Ok(profile_names(profile));
             }
-            let Some(path) = find_sidecar(source.path()) else {
-                return Ok(profile_names(profile));
-            };
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    return Ok(finish(
-                        profile,
-                        HashMap::new(),
-                        Some(format!("{}: {error}", path.display())),
-                    ));
-                }
-            };
-            match sidecar_names(&bytes, profile) {
-                Ok(external) => Ok(finish(profile, external, None)),
-                Err(error) => Ok(finish(
-                    profile,
-                    HashMap::new(),
-                    Some(format!("{}: {error}", path.display())),
-                )),
-            }
+            let (external, warning) = lenient_sidecar(profile, source.path());
+            Ok(finish(profile, external, warning))
         }
         SymbolMode::Sidecar => {
             let path = find_sidecar(source.path()).ok_or_else(|| {
@@ -158,9 +148,45 @@ pub fn attach(source: &Source, mode: SymbolMode) -> Result<Symbols, Error> {
             let external = sidecar_names(&bytes, profile)?;
             Ok(finish(profile, external, None))
         }
-        SymbolMode::Server => Err(Error::Unimplemented(
-            "asking a `samply load` server for names",
-        )),
+        SymbolMode::Server => {
+            // The sidecar is exact and cheap, so it still runs first; the
+            // server is only asked about what it could not name.
+            let (mut external, sidecar_warning) = lenient_sidecar(profile, source.path());
+            let server = Server::start(source.path())?;
+            let (extra, server_warning) = server.resolve(profile, &external)?;
+            external.extend(extra);
+            let warning = match (sidecar_warning, server_warning) {
+                (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+                (first, second) => first.or(second),
+            };
+            let mut symbols = finish(profile, external, warning);
+            // Keep the child alive in the returned value: it serves the names
+            // the query is about to read.
+            symbols.server = Some(server);
+            Ok(symbols)
+        }
+    }
+}
+
+/// The sidecar's names when there is one, read leniently.
+///
+/// A missing companion is no names; a malformed or unreadable one is no names
+/// and a warning, because the profile's own names still stand.
+fn lenient_sidecar(profile: &Profile, path: &Path) -> (HashMap<u32, Box<str>>, Option<String>) {
+    // A symbolicated profile already has every name the sidecar could add.
+    if profile.symbolicated() {
+        return (HashMap::new(), None);
+    }
+    let Some(path) = find_sidecar(path) else {
+        return (HashMap::new(), None);
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => return (HashMap::new(), Some(format!("{}: {error}", path.display()))),
+    };
+    match sidecar_names(&bytes, profile) {
+        Ok(external) => (external, None),
+        Err(error) => (HashMap::new(), Some(format!("{}: {error}", path.display()))),
     }
 }
 
@@ -191,14 +217,16 @@ fn finish(profile: &Profile, external: HashMap<u32, Box<str>>, warning: Option<S
         coverage: Coverage { resolved, total },
         external,
         warning,
+        server: None,
     }
 }
 
 /// Whether `name` says something about the frame rather than where it was.
 ///
 /// An empty name says nothing, and a sidecar can hand one over: it must not
-/// count as resolved, nor blank a row.
-fn is_resolved(name: &str) -> bool {
+/// count as resolved, nor blank a row. The symbol server uses the same rule to
+/// decide which frames are still worth asking about.
+pub(crate) fn is_resolved(name: &str) -> bool {
     !name.trim().is_empty() && name != "[unknown]" && !is_hex_address(name)
 }
 
