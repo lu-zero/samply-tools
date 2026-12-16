@@ -27,10 +27,18 @@ fn load(global: &Global, args: Load) -> Result<(), Error> {
             "load opens an existing profile; `--output` belongs to record and attach".to_owned(),
         ));
     }
+    browse(global, args.profile)
+}
+
+/// Open `profile` and run the terminal on it.
+///
+/// `--output` is not checked here: `record` and `attach` have already written
+/// the file it names, and they hand it to the same browser.
+fn browse(global: &Global, profile: PathBuf) -> Result<(), Error> {
     if global.quiet == 0 {
-        eprintln!("Reading {}", args.profile.display());
+        eprintln!("Reading {}", profile.display());
     }
-    let source = Source::open(args.profile)?;
+    let source = Source::open(profile)?;
     app(global, source)
 }
 
@@ -99,7 +107,7 @@ fn record(global: &Global, args: Record) -> Result<(), Error> {
     samply.arg("--").args(&args.command);
 
     run_samply(&mut samply)?;
-    load(global, Load { profile })
+    browse(global, profile)
 }
 
 /// Record a running process, then open what it wrote.
@@ -128,7 +136,7 @@ fn attach(global: &Global, args: Attach) -> Result<(), Error> {
         .arg(seconds_arg(args.seconds));
 
     run_samply(&mut samply)?;
-    load(global, Load { profile })
+    browse(global, profile)
 }
 
 /// `--user-only` is not samply's: it samples the kernel unconditionally, which
