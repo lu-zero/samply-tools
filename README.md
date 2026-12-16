@@ -26,9 +26,9 @@ The readers and the row folding work end to end; the rest is still holes.
 | row output (table, tsv, csv, json) | done |
 | `rows` / `total` folding, grouping, sorting | done |
 | filters, folded stacks, diffs, call trees | done (engine and `samply-q` writers) |
-| `perf.data` import | done for callchain samples (no unwinding; names are `lib+offset`) |
+| `perf.data` import | done: callchains plus user-stack unwinding for empty ones (names are `lib+offset`) |
 | `.syms.json` and symbol-server resolution | done (`auto` reads a sidecar; `--symbols server` asks a `samply load` server) |
-| the terminal interface | browse, sort, filter, group, zoom, caller tree (no flame graph or annotate yet) |
+| the terminal interface | browse, sort, filter, group, zoom, caller tree, flame bars, details (no annotate yet) |
 
 Every hole returns `Error::Unimplemented` naming what is missing, so nothing
 produces a wrong number while it is absent: `samply-q tree p.jslb.gz` says what
@@ -49,8 +49,9 @@ $ samply-tui record -- ./app --bench
 ```
 
 The terminal browser: `j`/`k` move, `s` sorts, `a` groups, `t` toggles the
-caller tree, `/` filters, Enter zooms into the selected line, Esc pops one
-zoom (or quits at the top), `r` resets, `q` quits.
+caller tree, `f` shows the flame bars, `d` toggles a details line, `/` filters,
+Enter zooms into the selected line, Esc pops one zoom (or quits at the top),
+`r` resets, `q` quits.
 
 `samply-q` exit codes: `0` ran, `1` `--fail-on-regression` found a row that
 grew past `--regression-threshold`, `2` a bad command line, an unreadable
