@@ -66,6 +66,8 @@ impl Server {
         let args = [
             OsString::from("load"),
             OsString::from("--no-open"),
+            // A profile may start with a dash.
+            OsString::from("--"),
             profile.as_os_str().to_owned(),
         ];
         Self::start_with(OsStr::new("samply"), &args, URL_DEADLINE)
@@ -100,25 +102,8 @@ impl Server {
         })
     }
 
-    /// Name the frames the profile and sidecar left unresolved.
-    ///
-    /// `named` is what the earlier sources resolved; a frame with a real name
-    /// there is not asked about. The answer only fills gaps, so a server's
-    /// fuzzier module matching can never replace an exact name.
-    ///
-    /// A module the server could not load is a warning, not an error: the rest
-    /// of the answer is still usable. Returns the new names and that warning.
-    pub(crate) fn resolve(
-        &self,
-        profile: &Profile,
-        named: &HashMap<u32, Box<str>>,
-    ) -> Result<Resolved, Error> {
-        let request = Request::build(profile, named);
-        // Nothing to ask: the profile and sidecar named every frame the server
-        // could help with. The server is still running (and still owned).
-        if request.frames.is_empty() {
-            return Ok((HashMap::new(), None));
-        }
+    /// Ask the server what `request` holds and map the answer back.
+    fn resolve_request(&self, request: Request) -> Result<Resolved, Error> {
         let body = request.to_json().to_string();
         let (status, response) =
             http_post(&self.endpoint, body.as_bytes(), CONNECT_TIMEOUT, IO_TIMEOUT)?;
@@ -132,6 +117,29 @@ impl Server {
         }
         request.apply(&response)
     }
+}
+
+/// Name the frames the profile and sidecar left unresolved.
+///
+/// `named` is what the earlier sources resolved; a frame with a real name
+/// there is not asked about. The answer only fills gaps, so a server's
+/// fuzzier module matching can never replace an exact name.
+///
+/// The server is started only when there is something to ask, and it is
+/// stopped before this returns: the names are all the caller needs from it.
+/// A module the server could not load is a warning, not an error: the rest
+/// of the answer is still usable. Returns the new names and that warning.
+pub(crate) fn resolve(
+    profile_path: &Path,
+    profile: &Profile,
+    named: &HashMap<u32, Box<str>>,
+) -> Result<Resolved, Error> {
+    let request = Request::build(profile, named);
+    if request.frames.is_empty() {
+        return Ok((HashMap::new(), None));
+    }
+    let server = Server::start(profile_path)?;
+    server.resolve_request(request)
 }
 
 /// The child process, killed and reaped on drop.
@@ -425,16 +433,24 @@ fn read_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), Error> {
         let value = value.trim();
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => {
-                content_length = Some(value.parse().map_err(|_| {
+                let length: usize = value.parse().map_err(|_| {
                     failure(format!(
                         "the symbol server's Content-Length {value:?} is not a number"
                     ))
-                })?);
+                })?;
+                // RFC 9112: disagreeing lengths are a framing error; the same
+                // one repeated is harmless.
+                if content_length.is_some_and(|seen| seen != length) {
+                    return Err(failure(
+                        "the symbol server sent two different Content-Length values",
+                    ));
+                }
+                content_length = Some(length);
             }
-            // The last encoding is the one that frames the body; `chunked`
-            // anywhere in the list is enough to know to de-chunk.
+            // `chunked` anywhere in any encoding list means the body is
+            // chunked, whatever a later header says.
             "transfer-encoding" => {
-                chunked = value
+                chunked |= value
                     .split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
             }
@@ -465,7 +481,10 @@ fn read_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), Error> {
 /// Read one CRLF-terminated line, without the terminator.
 fn read_line(reader: &mut impl BufRead) -> Result<String, Error> {
     let mut line = Vec::new();
+    // Bound the read itself, or one newline-free line would be buffered in
+    // full before the limit could reject it.
     let read = reader
+        .take(LINE_LIMIT as u64 + 1)
         .read_until(b'\n', &mut line)
         .map_err(|error| read_error("reading the answer", error))?;
     if read == 0 {
@@ -502,13 +521,17 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
             while !read_line(reader)?.is_empty() {}
             return Ok(body);
         }
-        if body.len() + size > BODY_LIMIT {
+        let Some(end) = body
+            .len()
+            .checked_add(size)
+            .filter(|end| *end <= BODY_LIMIT)
+        else {
             return Err(failure(format!(
                 "the symbol server's answer is over the {BODY_LIMIT}-byte limit"
             )));
-        }
+        };
         let start = body.len();
-        body.resize(start + size, 0);
+        body.resize(end, 0);
         reader
             .read_exact(&mut body[start..])
             .map_err(|error| read_error("reading a chunk", error))?;
@@ -1065,20 +1088,43 @@ mod tests {
 
     #[test]
     fn an_answer_names_the_frames_it_has_a_function_for() {
-        let request = request(&[(0, 0x10), (0, 0x20)]);
+        let request = request(&[(0, 0x10), (0, 0x20), (0, 0x30)]);
+        // A different function per stack: a mapping that only handled the
+        // first stack, or shifted the owners, would fail here.
         let body = br#"{"results":[{
             "stacks": [
                 [{"frame": 0, "module": "libc.so.6", "module_offset": "0x10", "function": "malloc"}],
-                [{"frame": 0, "module": "libc.so.6", "module_offset": "0x20"}]
+                [{"frame": 0, "module": "libc.so.6", "module_offset": "0x20", "function": "free"}],
+                [{"frame": 0, "module": "libc.so.6", "module_offset": "0x30"}]
             ],
             "found_modules": {"libc.so.6/dfb8e43a": true}
         }]}"#;
         let (named, warning) = request.apply(body).unwrap();
         assert_eq!(named.get(&0).map(|name| &**name), Some("malloc"));
+        assert_eq!(named.get(&1).map(|name| &**name), Some("free"));
         assert!(
-            !named.contains_key(&1),
+            !named.contains_key(&2),
             "a frame with no function is a miss"
         );
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn a_short_answer_is_an_error() {
+        let request = request(&[(0, 0x10), (0, 0x20)]);
+        let body = br#"{"results":[{"stacks": [[{"frame": 0, "module": "libc.so.6"}]], "found_modules": {}}]}"#;
+        let error = request.apply(body).unwrap_err();
+        assert!(error.to_string().contains("stack"), "{error}");
+    }
+
+    #[test]
+    fn nothing_to_ask_starts_no_server() {
+        // An empty profile has no frame to send, so a path that no server
+        // could ever serve must not even be spawned.
+        let profile = profile(&libs(&[]), &[]);
+        let (named, warning) =
+            resolve(Path::new("/does/not/exist.jslb"), &profile, &HashMap::new()).unwrap();
+        assert!(named.is_empty());
         assert!(warning.is_none());
     }
 

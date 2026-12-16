@@ -43,10 +43,12 @@ pub(crate) fn read_from<R: Read + Seek>(reader: R) -> Result<Profile, Error> {
     } = PerfFileReader::parse_file(reader)
         .map_err(|error| Error::Format(format!("the perf.data header: {error}")))?;
 
-    let main_attr = main_event(perf_file.event_attributes())?;
+    let attributes = perf_file.event_attributes();
+    let main_attr = main_event(attributes)?;
+    let unit = unit_of(attributes[main_attr].name.as_deref());
     let endian = perf_file.endian();
     let build_ids = perf_file.build_ids().unwrap_or_default();
-    let mut builder = Builder::new(endian, build_ids);
+    let mut builder = Builder::new(endian, build_ids, unit);
 
     loop {
         let record = record_iter
@@ -122,6 +124,25 @@ pub(crate) fn read_from<R: Read + Seek>(reader: R) -> Result<Profile, Error> {
 /// `perf record` writes the sampled event first, but a file can also carry
 /// auxiliary events (sched_switch and friends). The first attribute that
 /// samples an IP with a callchain is the one that can become stacks.
+/// What the periods count, as well as the event's name says it.
+///
+/// A period is an event count, never a duration: `cycles` counts cycles and
+/// `instructions` instructions, and an event nothing names is just an event.
+/// `Unit::Samples` would claim a sample count the weights do not hold.
+fn unit_of(event: Option<&str>) -> Unit {
+    let Some(event) = event else {
+        return Unit::Events;
+    };
+    let event = event.to_ascii_lowercase();
+    if event.contains("cycles") {
+        Unit::Cycles
+    } else if event.contains("instructions") {
+        Unit::Instructions
+    } else {
+        Unit::Events
+    }
+}
+
 fn main_event(attributes: &[AttributeDescription]) -> Result<usize, Error> {
     if attributes.is_empty() {
         return Err(Error::Format(
@@ -196,6 +217,8 @@ struct FrameKey {
 /// values the parsed records carry.
 struct Builder {
     endian: Endianness,
+    /// What the sample weights count.
+    unit: Unit,
     build_ids: HashMap<DsoKey, DsoInfo>,
     threads: Vec<ThreadEntry>,
     thread_index: HashMap<(i32, i32), usize>,
@@ -218,9 +241,10 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(endian: Endianness, build_ids: HashMap<DsoKey, DsoInfo>) -> Self {
+    fn new(endian: Endianness, build_ids: HashMap<DsoKey, DsoInfo>, unit: Unit) -> Self {
         Self {
             endian,
+            unit,
             build_ids,
             threads: Vec::new(),
             thread_index: HashMap::new(),
@@ -462,8 +486,9 @@ impl Builder {
         Profile {
             // A perf sample's weight is its event period, an event count, not
             // a duration: even when the sample carries a timestamp, nothing
-            // here can turn cycles into milliseconds.
-            unit: Unit::Samples,
+            // here can turn cycles into milliseconds. The unit names what the
+            // event counts, when its name says.
+            unit: self.unit,
             interval: Duration::ZERO,
             total_weight: self.total_weight,
             sample_count,
@@ -535,7 +560,15 @@ mod tests {
     use super::*;
 
     fn builder() -> Builder {
-        Builder::new(Endianness::LittleEndian, HashMap::new())
+        Builder::new(Endianness::LittleEndian, HashMap::new(), Unit::Events)
+    }
+
+    #[test]
+    fn the_event_name_decides_the_unit() {
+        assert_eq!(unit_of(Some("armv8_pmuv3_0/cycles/P")), Unit::Cycles);
+        assert_eq!(unit_of(Some("instructions")), Unit::Instructions);
+        assert_eq!(unit_of(Some("cache-misses")), Unit::Events);
+        assert_eq!(unit_of(None), Unit::Events);
     }
 
     fn map(
@@ -576,7 +609,7 @@ mod tests {
         builder.sample(100, 101, Some(0x1100), Some(7), Some(&[0x1100, 0x1000]));
         let profile = builder.finish();
 
-        assert_eq!(profile.unit(), Unit::Samples);
+        assert_eq!(profile.unit(), Unit::Events);
         assert_eq!(profile.sample_count(), 1);
         assert_eq!(profile.total_weight(), Weight::new(7.0));
         assert_eq!(profile.thread_count(), 1);

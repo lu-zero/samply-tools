@@ -26,7 +26,7 @@ The readers and the row folding work end to end; the rest is still holes.
 | row output (table, tsv, csv, json) | done |
 | `rows` / `total` folding, grouping, sorting | done |
 | filters, folded stacks, diffs, call trees | done (engine and `samply-q` writers) |
-| `perf.data` import | not written |
+| `perf.data` import | done for callchain samples (no unwinding; names are `lib+offset`) |
 | `.syms.json` and symbol-server resolution | done (`auto` reads a sidecar; `--symbols server` asks a `samply load` server) |
 | the terminal interface | browse, sort, filter, group, zoom, caller tree (no flame graph or annotate yet) |
 

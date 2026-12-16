@@ -9,7 +9,7 @@ use serde_json::Value;
 use winnow_args::ValueEnum;
 
 use crate::profile::{Error, Profile, Source};
-use crate::symbol_server::Server;
+use crate::symbol_server;
 
 /// Where function names come from.
 ///
@@ -68,8 +68,6 @@ pub struct Symbols {
     coverage: Coverage,
     external: HashMap<u32, Box<str>>,
     warning: Option<String>,
-    /// The symbol server child, when `server` mode started one.
-    server: Option<Server>,
 }
 
 impl Symbols {
@@ -152,18 +150,14 @@ pub fn attach(source: &Source, mode: SymbolMode) -> Result<Symbols, Error> {
             // The sidecar is exact and cheap, so it still runs first; the
             // server is only asked about what it could not name.
             let (mut external, sidecar_warning) = lenient_sidecar(profile, source.path());
-            let server = Server::start(source.path())?;
-            let (extra, server_warning) = server.resolve(profile, &external)?;
+            let (extra, server_warning) =
+                symbol_server::resolve(source.path(), profile, &external)?;
             external.extend(extra);
             let warning = match (sidecar_warning, server_warning) {
                 (Some(first), Some(second)) => Some(format!("{first}; {second}")),
                 (first, second) => first.or(second),
             };
-            let mut symbols = finish(profile, external, warning);
-            // Keep the child alive in the returned value: it serves the names
-            // the query is about to read.
-            symbols.server = Some(server);
-            Ok(symbols)
+            Ok(finish(profile, external, warning))
         }
     }
 }
@@ -217,7 +211,6 @@ fn finish(profile: &Profile, external: HashMap<u32, Box<str>>, warning: Option<S
         coverage: Coverage { resolved, total },
         external,
         warning,
-        server: None,
     }
 }
 
