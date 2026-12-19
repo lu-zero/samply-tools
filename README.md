@@ -15,6 +15,7 @@ Self time, total time and the filter language have exactly one definition, in
 layout exists to prevent.
 
 [samply]: https://github.com/mstange/samply
+[asciinema]: https://asciinema.org
 
 ## Install
 
@@ -59,6 +60,18 @@ What is still out of reach:
 - The terminal has no annotate pane (source or assembly) yet.
 - There is no live view: samply serves finished files, so `attach` records one
   window and opens it when the window closes.
+
+## Demos
+
+Recorded terminal sessions live in [`docs/casts`](docs/casts) and replay with
+[asciinema]:
+
+```console
+$ asciinema play docs/casts/tui.cast
+$ asciinema play docs/casts/top.cast
+```
+
+[`docs/casts/record.sh`](docs/casts/record.sh) re-records them all.
 
 ## Documentation
 

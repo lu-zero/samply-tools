@@ -1,0 +1,3 @@
+{"version":3,"term":{"cols":80,"rows":24},"timestamp":1797697885,"idle_time_limit":1.0,"command":"./target/debug/samply-q fold crates/samply-profile/tests/fixtures/out.jslb","env":{"SHELL":"/bin/bash"}}
+[0.007, "o", "main 2\r\nmain;idle 3\r\nmain;work 3\r\n"]
+[0.000, "x", "0"]

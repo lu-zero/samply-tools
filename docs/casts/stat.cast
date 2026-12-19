@@ -1,0 +1,3 @@
+{"version":3,"term":{"cols":80,"rows":24},"timestamp":1797697885,"idle_time_limit":1.0,"command":"./target/debug/samply-q stat --group-by dso crates/samply-profile/tests/fixtures/out.jslb","env":{"SHELL":"/bin/bash"}}
+[0.007, "o", "self (ms)   self%  total (ms)  samples  name\r\n      8.0  100.0%         8.0        8  [unknown]\r\n"]
+[0.000, "x", "0"]

@@ -1,0 +1,3 @@
+{"version":3,"term":{"cols":80,"rows":24},"timestamp":1797697885,"idle_time_limit":1.0,"command":"./target/debug/samply-q top -n 5 crates/samply-profile/tests/fixtures/out.jslb","env":{"SHELL":"/bin/bash"}}
+[0.007, "o", "self (ms)  self%  total (ms)  samples  name\r\n      2.0  25.0%         8.0        2  main\r\n      3.0  37.5%         3.0        3  idle\r\n      3.0  37.5%         3.0        3  work\r\n"]
+[0.000, "x", "0"]
