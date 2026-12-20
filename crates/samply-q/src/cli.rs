@@ -41,6 +41,11 @@ pub struct Global {
     /// Write to this file instead of standard output.
     #[arg(short, long, global, value_name = "FILE")]
     pub output: Option<PathBuf>,
+    /// When to color the table.
+    ///
+    /// Only the human table is colored; tsv, csv and json are never.
+    #[arg(long, global, value_name = "WHEN", default = "auto")]
+    pub color: ColorWhen,
     /// Do not print a header line.
     #[arg(long, global)]
     pub no_header: bool,
@@ -183,6 +188,19 @@ pub struct Fold {
     /// The profile.
     #[arg(positional, value_name = "PROFILE")]
     pub profile: PathBuf,
+}
+
+/// When output is colored.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[arg(rename_all = "kebab-case")]
+pub enum ColorWhen {
+    /// When standard output is a terminal and `NO_COLOR` is unset.
+    #[default]
+    Auto,
+    /// Always, even into a pipe.
+    Always,
+    /// Never.
+    Never,
 }
 
 /// How rows are written.

@@ -6,18 +6,20 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 
 use samply_profile::{DiffRow, Error, Profile, Row, Tree, TreeNode, Unit, Weight};
 
-use crate::cli::{Global, OutputFormat};
+use crate::cli::{ColorWhen, Global, OutputFormat};
 
 /// Where a query's output goes.
 pub struct Out {
     sink: Box<dyn Write>,
     format: OutputFormat,
     header: bool,
+    /// Whether the table gets ANSI styles. Machine formats never do.
+    color: bool,
 }
 
 impl Out {
@@ -31,6 +33,7 @@ impl Out {
             sink,
             format: global.format,
             header: !global.no_header,
+            color: wants_color(global),
         })
     }
 
@@ -38,7 +41,7 @@ impl Out {
     pub fn rows(&mut self, rows: &[Row], profile: &Profile) -> Result<(), Error> {
         let (unit, total) = (profile.unit(), profile.total_weight());
         let text = match self.format {
-            OutputFormat::Table => table_text(rows, self.header, unit, total),
+            OutputFormat::Table => table_text(rows, self.header, unit, total, self.color),
             OutputFormat::Tsv => delimited_text(rows, '\t', self.header, unit),
             OutputFormat::Csv => delimited_text(rows, ',', self.header, unit),
             OutputFormat::Json => json_text(rows, unit, total)?,
@@ -384,8 +387,12 @@ fn push_field(text: &mut String, field: &str, delimiter: char) {
 }
 
 /// Aligned columns, the name last.
-fn table_text(rows: &[Row], header: bool, unit: Unit, total: Weight) -> String {
+///
+/// Color is decided after the widths are: an ANSI escape is not a column, so
+/// the plain text is measured and only the written cell is wrapped.
+fn table_text(rows: &[Row], header: bool, unit: Unit, total: Weight, color: bool) -> String {
     let mut lines: Vec<[String; 5]> = Vec::with_capacity(rows.len() + 1);
+    let mut styles: Vec<[Option<&'static str>; 5]> = Vec::with_capacity(rows.len() + 1);
     lines.push([
         format!("self ({unit})"),
         "self%".to_owned(),
@@ -393,6 +400,7 @@ fn table_text(rows: &[Row], header: bool, unit: Unit, total: Weight) -> String {
         "samples".to_owned(),
         "name".to_owned(),
     ]);
+    styles.push([Some(BOLD); 5]);
     for row in rows {
         lines.push([
             format!("{:.1}", row.self_weight.get()),
@@ -400,6 +408,13 @@ fn table_text(rows: &[Row], header: bool, unit: Unit, total: Weight) -> String {
             format!("{:.1}", row.total_weight.get()),
             row.samples.to_string(),
             row.name.clone(),
+        ]);
+        styles.push([
+            None,
+            heat(row.self_share(total)),
+            None,
+            None,
+            placeholder(&row.name).then_some(DIM),
         ]);
     }
     let widths: Vec<usize> = (0..4)
@@ -418,16 +433,71 @@ fn table_text(rows: &[Row], header: bool, unit: Unit, total: Weight) -> String {
             continue;
         }
         for (column, cell) in line.iter().enumerate() {
-            if column < 4 {
-                write!(text, "{cell:>width$}  ", width = widths[column])
-                    .expect("writing to a String cannot fail");
+            let cell = if color {
+                ansi(cell, styles[index][column])
             } else {
-                text.push_str(cell);
+                cell.clone()
+            };
+            if column < 4 {
+                let width = widths[column];
+                text.push_str(&format!("{cell:>width$}"));
+                text.push_str("  ");
+            } else {
+                text.push_str(&cell);
             }
         }
         text.push('\n');
     }
     text
+}
+
+/// Bold, dim, and the heat of a share.
+const BOLD: &str = "1";
+const DIM: &str = "2";
+
+/// A style by how large a share is: the eye should find the hot rows first.
+fn heat(share: f64) -> Option<&'static str> {
+    if share >= 0.5 {
+        Some("31") // red
+    } else if share >= 0.2 {
+        Some("33") // yellow
+    } else if share >= 0.05 {
+        Some("36") // cyan
+    } else {
+        None
+    }
+}
+
+/// Whether a name says where a frame is rather than what it is.
+fn placeholder(name: &str) -> bool {
+    name == "[unknown]"
+        || name.strip_prefix("0x").is_some_and(|digits| {
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
+/// `cell` wrapped in `style`, or unchanged when there is none.
+fn ansi(cell: &str, style: Option<&str>) -> String {
+    match style {
+        Some(style) => format!("\x1b[{style}m{cell}\x1b[0m"),
+        None => cell.to_owned(),
+    }
+}
+
+/// Whether the table should be colored.
+fn wants_color(global: &Global) -> bool {
+    match global.color {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        // A file is not a terminal, NO_COLOR is the user's standing answer,
+        // and a dumb terminal cannot render the escapes anyway.
+        ColorWhen::Auto => {
+            global.output.is_none()
+                && io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+        }
+    }
 }
 
 /// One JSON object: the shape of the whole run, then its rows.
@@ -520,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_table_aligns_and_counts_shares_of_the_run() {
-        let text = table_text(&rows(), true, Unit::Milliseconds, Weight::new(100.0));
+        let text = table_text(&rows(), true, Unit::Milliseconds, Weight::new(100.0), false);
         assert_eq!(
             text,
             concat!(
@@ -533,11 +603,66 @@ mod tests {
 
     #[test]
     fn a_table_without_a_header_starts_at_the_first_row() {
-        let text = table_text(&rows(), false, Unit::Samples, Weight::new(40.0));
+        let text = table_text(&rows(), false, Unit::Samples, Weight::new(40.0), false);
         let first = text.lines().next().unwrap();
         assert!(first.trim_start().starts_with("30.0"), "{text}");
         assert!(first.contains("75.0%"), "{text}");
         assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn color_styles_the_table_without_moving_its_columns() {
+        let plain = table_text(&rows(), true, Unit::Milliseconds, Weight::new(100.0), false);
+        let colored = table_text(&rows(), true, Unit::Milliseconds, Weight::new(100.0), true);
+
+        // The escapes are there: bold header, red for a 30% share is yellow...
+        assert!(colored.contains("\x1b[1m"), "header bold");
+        assert!(colored.contains("\x1b[33m"), "30% is in the yellow band");
+        // ...and stripping them gives the plain table byte for byte.
+        let stripped = strip_ansi(&colored);
+        assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn a_placeholder_name_is_dim() {
+        let text = table_text(
+            &[row("0x1a2b", 0.0, 0.0, 1)],
+            false,
+            Unit::Samples,
+            Weight::new(10.0),
+            true,
+        );
+        assert!(text.contains("\x1b[2m0x1a2b\x1b[0m"), "{text:?}");
+        assert!(!text.contains("\x1b[2mmain"), "a real name is not dim");
+    }
+
+    #[test]
+    fn machine_formats_have_no_escapes() {
+        // Only the table arm receives the color flag, so this is structural,
+        // but it is the promise scripts rely on.
+        for text in [
+            delimited_text(&rows(), '\t', true, Unit::Milliseconds),
+            delimited_text(&rows(), ',', true, Unit::Milliseconds),
+            json_text(&rows(), Unit::Milliseconds, Weight::new(100.0)).unwrap(),
+        ] {
+            assert!(!text.contains('\x1b'), "{text}");
+        }
+    }
+
+    /// Drop every `ESC [ ... m` sequence, for comparing styled to plain.
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find('\x1b') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start..];
+            match after.find('m') {
+                Some(end) => rest = &after[end + 1..],
+                None => return out,
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     #[test]

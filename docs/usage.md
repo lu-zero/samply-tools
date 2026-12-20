@@ -22,7 +22,13 @@ $ samply-q [GLOBAL OPTIONS] <COMMAND> [OPTIONS] <PROFILE>
 | `fold` | folded stacks (`a;b;c weight`), for inferno or speedscope |
 
 Global flags: `-f/--format table|tsv|csv|json`, `--symbols auto|sidecar|server|none`,
-`-o/--output FILE`, `--no-header`, `-q/--quiet` (repeatable), `-v/--verbose`.
+`-o/--output FILE`, `--color auto|always|never`, `--no-header`, `-q/--quiet`
+(repeatable), `-v/--verbose`.
+
+Only the table is ever colored: `tsv`, `csv` and `json` stay plain so a
+pipeline can rely on them. `auto` (the default) colors when standard output is
+a terminal, `NO_COLOR` is unset and `TERM` is not `dumb`; `always` and `never`
+override that.
 
 Every command that takes `--match` accepts a filter (see
 [`filters.md`](filters.md)). A profile named `-weird.jslb` goes after `--`.
