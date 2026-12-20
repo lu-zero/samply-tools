@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use samply_profile::{HumanDuration, SymbolMode};
 use winnow_args::{Args, Subcommand};
 
-/// Browse a samply profile: call tree, flame graph, annotate.
+/// Browse a samply profile: rows, call tree, flame bars, details.
 #[derive(Args, Debug)]
 #[arg(
     name = "samply-tui",
@@ -66,7 +66,7 @@ pub struct Load {
 
 #[derive(Args, Debug)]
 pub struct Record {
-    /// Sample only user code. samply has no flag for this yet.
+    /// Sample only user code (not supported: samply has no such flag yet).
     #[arg(long)]
     pub user_only: bool,
     /// Write the symbol names beside the profile, so it opens without a server.
@@ -91,7 +91,7 @@ pub struct Attach {
     /// How long to record for.
     #[arg(short, long, value_name = "DURATION", default = "10")]
     pub seconds: HumanDuration,
-    /// Sample only user code. samply has no flag for this yet.
+    /// Sample only user code (not supported: samply has no such flag yet).
     #[arg(long)]
     pub user_only: bool,
 }

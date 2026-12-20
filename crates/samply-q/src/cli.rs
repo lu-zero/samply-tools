@@ -115,7 +115,7 @@ pub struct Tree {
     /// How many levels to expand.
     #[arg(short, long, value_name = "N", default = "5")]
     pub depth: usize,
-    /// Keep only frames matching this filter.
+    /// Name tree nodes by this attribute.
     #[arg(short, long, value_name = "ATTR", default = "symbol")]
     pub group_by: GroupBy,
     /// The profile.
@@ -196,7 +196,7 @@ pub enum OutputFormat {
     Tsv,
     /// Comma-separated, one header line.
     Csv,
-    /// One JSON array.
+    /// One JSON document: the unit, the total and the rows.
     Json,
 }
 
