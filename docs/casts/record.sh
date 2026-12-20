@@ -10,6 +10,9 @@ cd "$(dirname "$0")/../.."
 # Nothing here reads the keyboard (expect drives the TUI), and asciinema
 # forwards its stdin to the pty: an open pipe that never ends would hang it.
 exec </dev/null
+# The demos should show the color: this shell may be dumb, or asking for none.
+export TERM=xterm-256color
+unset NO_COLOR
 
 cargo build -q
 cast=docs/casts
